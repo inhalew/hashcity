@@ -4,7 +4,7 @@
 
 # HashCity
 
-Native Android port of the Xbox 360 static recompilation of Grand Theft Auto IV, based on [Liberty Recompiled](https://github.com/OZORDI/LibertyRecomp) and ReXGlue.
+Native Android port of the Xbox 360 static recompilation of Grand Theft Auto IV, based on [Liberty Recompiled](https://github.com/OZORDI/LibertyRecomp), [Liberty Recompiled Android](https://github.com/vaduur/LibertyRecompAndroid) and ReXGlue.
 
 The game code is statically recompiled to native `arm64-v8a` and renders through Vulkan (bundled Mesa Turnip for Adreno 6xx/7xx, or system/custom Vulkan driver). No emulator or JIT is used.
 
