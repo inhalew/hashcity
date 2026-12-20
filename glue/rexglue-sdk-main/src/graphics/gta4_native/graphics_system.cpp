@@ -5,6 +5,7 @@
 #include "graphics_system.h"
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #endif
 #include "native_pipeline_stats.h"
@@ -167,7 +168,8 @@ REXCVAR_DEFINE_BOOL(gta4_native_constant_align64, true, "GTA IV/Diagnostics",
                     "Align constant arena allocations to 64 bytes (required by uniform banks)");
 REXCVAR_DEFINE_BOOL(gta4_native_ubo_layout, true, "GTA IV/Diagnostics",
                     "Add and bind the uniform constant bank descriptor set");
-REXCVAR_DEFINE_BOOL(gta4_native_skip_attachment_barriers, false, "GTA IV/Graphics/Native Renderer",
+REXCVAR_DEFINE_BOOL(gta4_native_skip_attachment_barriers, REX_PLATFORM_ANDROID,
+                    "GTA IV/Graphics/Native Renderer",
                     "Skip attachment-to-same-attachment layout barriers between rendering scopes "
                     "(Turnip keeps draw order across scopes)");
 REXCVAR_DEFINE_UINT32(gta4_profile_native_capture_trigger, 0, "GTA IV/Diagnostics",
@@ -400,6 +402,10 @@ REXCVAR_DEFINE_BOOL(gta4_pipeline_stats, false, "GTA IV/Diagnostics",
                     "Log driver shader statistics of the most-drawn pipelines (Android)");
 REXCVAR_DEFINE_BOOL(gta4_gpu_counters, false, "GTA IV/Diagnostics",
                     "Sample Adreno hardware counters per frame through VK_KHR_performance_query (Android)");
+REXCVAR_DEFINE_BOOL(gta4_native_perf_telemetry, false, "GTA IV/Diagnostics",
+                    "Collect per-site barrier/render-scope/resolve counters and 3s draw census on Android");
+REXCVAR_DEFINE_BOOL(gta4_disable_dof, false, "GTA IV/Graphics/Post-Processing",
+                    "Disable depth-of-field blur while keeping tone-mapping and other post-processing");
 REXCVAR_DEFINE_BOOL(gta4_native_pipelined_recording, true, "GTA IV/Graphics/Native Renderer",
                     "Record and submit each frame on a second thread while the worker assembles the next");
 REXCVAR_DEFINE_BOOL(gta4_native_async_command_retire, true, "GTA IV/Graphics/Native Renderer",
@@ -670,11 +676,24 @@ void LogFrameTimeline(uint32_t frame) {
 std::atomic<uint64_t> g_worker_ring_draws{0}, g_worker_ring_fallbacks{0};
 std::atomic<uint64_t> g_worker_ring_checked{0}, g_worker_ring_mismatches{0};
 // TEMP: rendering-scope breaks by source line (perf investigation).
+std::atomic<bool> g_perf_telemetry_enabled{false};
 std::array<std::atomic<uint32_t>, 40000> g_rendering_end_sites{};
 std::array<std::atomic<uint32_t>, 40000> g_barrier_sites{};
 std::array<std::atomic<uint32_t>, 4096> g_rendering_split_reasons{};
 // TEMP: resolve-class GPU work per call site, and resolve reuse totals.
 std::array<std::atomic<uint32_t>, 65536> g_resolve_sites{};
+inline void RecordBarrierSite(uint32_t line) noexcept {
+  if (__builtin_expect(g_perf_telemetry_enabled.load(std::memory_order_relaxed), 0) &&
+      line < g_barrier_sites.size()) {
+    g_barrier_sites[line].fetch_add(1, std::memory_order_relaxed);
+  }
+}
+inline void RecordResolveSite(uint32_t line) noexcept {
+  if (__builtin_expect(g_perf_telemetry_enabled.load(std::memory_order_relaxed), 0) &&
+      line < g_resolve_sites.size()) {
+    g_resolve_sites[line].fetch_add(1, std::memory_order_relaxed);
+  }
+}
 std::atomic<uint64_t> g_resolve_reuse_candidates{0}, g_resolve_reuse_hits{0};
 // TEMP: vertex-cache reordering coverage: [0] rejected, [1] eligible.
 std::array<std::atomic<uint64_t>, 2> g_vertex_cache_draws{}, g_vertex_cache_indices{};
@@ -728,7 +747,10 @@ namespace transition = rex::diagnostics::gta4_transition;
 // The diagnostics policy is configured once at startup and never changes, but
 // asking it is a call into the runtime library; the recorder asks dozens of
 // times per draw. Cached once the policy is configured.
-bool CachedDiagnosticsEnabled(rex::diagnostics::Category category) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+inline bool CachedDiagnosticsEnabled(rex::diagnostics::Category category) noexcept {
   static std::atomic<uint32_t> cached_mask{0};  // bit 31: cached
   uint32_t mask = cached_mask.load(std::memory_order_relaxed);
   if (!(mask & 0x80000000u)) [[unlikely]] {
@@ -3434,8 +3456,15 @@ size_t Gta4NativeGraphicsSystem::NativePersistentBufferKeyHash::operator()(
 
 size_t Gta4NativeGraphicsSystem::NativeSharedConstantSemanticKeyHash::operator()(
     const NativeSharedConstantSemanticKey& key) const noexcept {
-  const auto words = NativeSharedKeyWords(key);
-  return size_t(XXH3_64bits(words.data(), sizeof(words)));
+  constexpr size_t kHashedBytes =
+      offsetof(NativeSharedConstantSemanticKey, split_postfx_applied) +
+      sizeof(key.split_postfx_applied);
+  static_assert(std::is_trivially_copyable_v<NativeSharedConstantSemanticKey>);
+  static_assert(kHashedBytes ==
+                sizeof(key.texture_descriptor_indices) + sizeof(key.sampler_descriptor_indices) +
+                    sizeof(key.sampler_lod_bias_bits) + sizeof(key.boolean_version) +
+                    7 * sizeof(uint64_t) + 32 * sizeof(uint32_t) + 3 * sizeof(uint8_t));
+  return size_t(XXH3_64bits(&key, kHashedBytes));
 }
 
 Gta4NativeGraphicsSystem::Gta4NativeGraphicsSystem() = default;
@@ -4992,8 +5021,7 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       if (!vertex_data) {
         return reject(header.type, "up-payload-translation");
       }
-      native_command.payload.resize(draw.vertex_data_size);
-      std::memcpy(native_command.payload.data(), vertex_data, draw.vertex_data_size);
+      native_command.payload.assign(vertex_data, vertex_data + draw.vertex_data_size);
     }
   } else if (header.type == CommandType::kDrawPrimitive ||
              header.type == CommandType::kDrawIndexedPrimitive) {
@@ -5008,6 +5036,9 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
           LoadGuestWord(device_state, kStreamBufferBase + stream * sizeof(uint32_t));
       if (handle) {
         native_command.vertex_buffers[stream] = CaptureBufferResource(handle);
+        if (native_command.vertex_buffers[stream]) {
+          native_command.populated_vertex_buffer_mask |= (uint32_t{1} << stream);
+        }
       }
     }
     if (header.type == CommandType::kDrawIndexedPrimitive) {
@@ -5091,6 +5122,9 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         }
         native_command.textures[stage] = CaptureTextureResource(handle, fetch, stage);
         const auto& texture = native_command.textures[stage];
+        if (texture) {
+          native_command.populated_texture_mask |= (uint32_t{1} << stage);
+        }
         const uint64_t generation = texture ? texture->generation : 0;
         if (REXCVAR_GET(gta4_native_vertex_texture_trace) && generation != recheck->second.generation) {
           REXLOG_WARN(
@@ -5107,6 +5141,9 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         continue;
       }
       native_command.textures[stage] = CaptureTextureResource(handle, fetch, stage);
+      if (native_command.textures[stage]) {
+        native_command.populated_texture_mask |= (uint32_t{1} << stage);
+      }
     }
   }
 
@@ -6181,7 +6218,8 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
       mip.buffer_row_length = mip.buffer_image_height = extent;
       mip.payload_offset = resource->payload.size();
       mip.payload_size = coverage_mips[level].size();
-      resource->payload.insert(resource->payload.end(), coverage_mips[level].begin(), coverage_mips[level].end());
+      resource->payload.insert(resource->payload.end(), coverage_mips[level].data(),
+                               coverage_mips[level].data() + coverage_mips[level].size());
       resource->mip_levels.push_back(mip);
     }
     const uint64_t replacement_hash =
@@ -6320,7 +6358,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
   auto log_frame_batch = [this](std::string_view boundary, const NativeCommand& boundary_command,
                                 uint32_t submitted_frame, size_t queued_after_boundary) {
 #if REX_PLATFORM_ANDROID
-    {
+    if (REXCVAR_GET(gta4_native_perf_telemetry)) {
       // TEMP: per-frame draw census by render target size (perf investigation).
       static uint64_t last_report = 0;
       const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
@@ -7005,134 +7043,136 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
                                 g_worker_ring_fallbacks.exchange(0) / 120.0,
                                 (unsigned long long)g_worker_ring_mismatches.exchange(0),
                                 (unsigned long long)g_worker_ring_checked.exchange(0), types.c_str());
-            __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
-                                "vk: %s ubo-shaders=%u ubo-loads=%llu legacy-mul=%llu",
-                                ui::vulkan::ConsumeCommandCounters(120).c_str(), ubo_rewritten_shaders_,
-                                (unsigned long long)ubo_rewritten_loads_,
-                                (unsigned long long)legacy_mul_rewrites_);
-            if (pipeline_stats_.ready() && ++pipeline_stats_reports_ % 5 == 0) {
-              const std::string report = pipeline_stats_.Report(14);
-              size_t begin = 0;
-              while (begin < report.size()) {
-                size_t end = report.find('\n', begin);
-                if (end == std::string::npos) end = report.size();
-                __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "pipeline-stats: %s",
-                                    report.substr(begin, std::min<size_t>(end - begin, 1000)).c_str());
-                begin = end + 1;
-              }
-            }
-            if (gpu_counters_.ready()) {
-              const std::string report = gpu_counters_.Report();
-              for (size_t offset = 0; offset < report.size(); offset += 900)
-                __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "gpu-counters: %s",
-                                    report.substr(offset, 900).c_str());
-            }
-            {
-              std::vector<std::pair<uint32_t, uint32_t>> sites;
-              for (uint32_t line = 0; line < g_rendering_end_sites.size(); ++line)
-                if (const uint32_t n = g_rendering_end_sites[line].exchange(0)) sites.emplace_back(n, line);
-              std::sort(sites.rbegin(), sites.rend());
-              std::string top;
-              for (size_t i = 0; i < sites.size() && i < 12; ++i)
-                top += fmt::format(" L{}={:.0f}", sites[i].second, sites[i].first / 120.0);
-              __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "rendering-ends/frame:%s", top.c_str());
-            }
-            {
-              std::vector<std::pair<uint32_t, uint32_t>> sites;
-              for (uint32_t line = 0; line < g_barrier_sites.size(); ++line)
-                if (const uint32_t n = g_barrier_sites[line].exchange(0)) sites.emplace_back(n, line);
-              std::sort(sites.rbegin(), sites.rend());
-              std::string top;
-              for (size_t i = 0; i < sites.size() && i < 12; ++i)
-                top += fmt::format(" L{}={:.0f}", sites[i].second, sites[i].first / 120.0);
-              __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "barriers/frame:%s", top.c_str());
-            }
-            {
-              std::vector<std::pair<uint32_t, uint32_t>> sites;
-              for (uint32_t line = 0; line < g_resolve_sites.size(); ++line)
-                if (const uint32_t n = g_resolve_sites[line].exchange(0)) sites.emplace_back(n, line);
-              std::sort(sites.rbegin(), sites.rend());
-              std::string top;
-              for (size_t i = 0; i < sites.size() && i < 12; ++i)
-                top += fmt::format(" L{}={:.1f}", sites[i].second, sites[i].first / 120.0);
-              {
-                std::map<std::string, uint32_t> kinds;
-                {
-                  std::lock_guard lock(g_resolve_kinds_mutex);
-                  kinds.swap(g_resolve_kinds);
-                }
-                std::string line;
-                for (const auto& [key, n] : kinds)
-                  if (n >= 60) line += fmt::format(" [{}]={:.1f}", key, n / 120.0);
-                for (size_t offset = 0; offset < line.size(); offset += 900)
-                  __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "resolve-kinds:%s",
-                                      line.substr(offset, 900).c_str());
-              }
+            if (REXCVAR_GET(gta4_native_perf_telemetry)) {
               __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
-                                  "skips/frame: invisible-draws=%.1f repeated-clears=%.1f "
-                                  "water-reflection=%.2f water-culled=%.1f shadow-culled=%.1f "
-                                  "lazy-resolves=%.1f "
-                                  "kept-state=%.1f "
-                                  "resolve-swaps=%.1f/%.1f present-from-surface=%.2f "
-                                  "materialize draw/clear/rclear/other=%.1f/%.1f/%.1f/%.1f skipped=%.1f "
-                                  "indexed-merged=%.1f",
-                                  g_invisible_draws_skipped.exchange(0) / 120.0,
-                                  g_repeated_clears_skipped.exchange(0) / 120.0,
-                                  g_water_reflections_skipped.exchange(0) / 120.0,
-                                  g_water_reflection_draws_culled.exchange(0) / 120.0,
-                                  g_shadow_draws_culled.exchange(0) / 120.0,
-
-                                  g_lazy_resolves_skipped.exchange(0) / 120.0,
-                                  g_draw_state_kept.exchange(0) / 120.0,
-                                  g_resolve_swaps_fast.exchange(0) / 120.0,
-                                  g_resolve_swaps_planned.exchange(0) / 120.0,
-                                  g_present_from_surface.exchange(0) / 120.0,
-                                  g_materializations[0].exchange(0) / 120.0,
-                                  g_materializations[1].exchange(0) / 120.0,
-                                  g_materializations[2].exchange(0) / 120.0,
-                                  g_materializations[3].exchange(0) / 120.0,
-                                  g_materializations_skipped.exchange(0) / 120.0,
-                                  g_indexed_draws_merged.exchange(0) / 120.0);
+                                  "vk: %s ubo-shaders=%u ubo-loads=%llu legacy-mul=%llu",
+                                  ui::vulkan::ConsumeCommandCounters(120).c_str(), ubo_rewritten_shaders_,
+                                  (unsigned long long)ubo_rewritten_loads_,
+                                  (unsigned long long)legacy_mul_rewrites_);
+              if (pipeline_stats_.ready() && ++pipeline_stats_reports_ % 5 == 0) {
+                const std::string report = pipeline_stats_.Report(14);
+                size_t begin = 0;
+                while (begin < report.size()) {
+                  size_t end = report.find('\n', begin);
+                  if (end == std::string::npos) end = report.size();
+                  __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "pipeline-stats: %s",
+                                      report.substr(begin, std::min<size_t>(end - begin, 1000)).c_str());
+                  begin = end + 1;
+                }
+              }
+              if (gpu_counters_.ready()) {
+                const std::string report = gpu_counters_.Report();
+                for (size_t offset = 0; offset < report.size(); offset += 900)
+                  __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "gpu-counters: %s",
+                                      report.substr(offset, 900).c_str());
+              }
               {
-                std::string a2, a11;
-                for (uint32_t i = 0; i < g_resolve_swap_rejects.size(); ++i) {
-                  if (const uint32_t n = g_resolve_swap_rejects[i].exchange(0))
-                    a2 += fmt::format(" r{}={:.1f}", i, n / 120.0);
-                  if (const uint32_t n = g_present_surface_rejects[i].exchange(0))
-                    a11 += fmt::format(" r{}={:.2f}", i, n / 120.0);
+                std::vector<std::pair<uint32_t, uint32_t>> sites;
+                for (uint32_t line = 0; line < g_rendering_end_sites.size(); ++line)
+                  if (const uint32_t n = g_rendering_end_sites[line].exchange(0)) sites.emplace_back(n, line);
+                std::sort(sites.rbegin(), sites.rend());
+                std::string top;
+                for (size_t i = 0; i < sites.size() && i < 12; ++i)
+                  top += fmt::format(" L{}={:.0f}", sites[i].second, sites[i].first / 120.0);
+                __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "rendering-ends/frame:%s", top.c_str());
+              }
+              {
+                std::vector<std::pair<uint32_t, uint32_t>> sites;
+                for (uint32_t line = 0; line < g_barrier_sites.size(); ++line)
+                  if (const uint32_t n = g_barrier_sites[line].exchange(0)) sites.emplace_back(n, line);
+                std::sort(sites.rbegin(), sites.rend());
+                std::string top;
+                for (size_t i = 0; i < sites.size() && i < 12; ++i)
+                  top += fmt::format(" L{}={:.0f}", sites[i].second, sites[i].first / 120.0);
+                __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "barriers/frame:%s", top.c_str());
+              }
+              {
+                std::vector<std::pair<uint32_t, uint32_t>> sites;
+                for (uint32_t line = 0; line < g_resolve_sites.size(); ++line)
+                  if (const uint32_t n = g_resolve_sites[line].exchange(0)) sites.emplace_back(n, line);
+                std::sort(sites.rbegin(), sites.rend());
+                std::string top;
+                for (size_t i = 0; i < sites.size() && i < 12; ++i)
+                  top += fmt::format(" L{}={:.1f}", sites[i].second, sites[i].first / 120.0);
+                {
+                  std::map<std::string, uint32_t> kinds;
+                  {
+                    std::lock_guard lock(g_resolve_kinds_mutex);
+                    kinds.swap(g_resolve_kinds);
+                  }
+                  std::string line;
+                  for (const auto& [key, n] : kinds)
+                    if (n >= 60) line += fmt::format(" [{}]={:.1f}", key, n / 120.0);
+                  for (size_t offset = 0; offset < line.size(); offset += 900)
+                    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "resolve-kinds:%s",
+                                        line.substr(offset, 900).c_str());
                 }
                 __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
-                                    "swap-rejects/frame:%s | present-rejects/frame:%s", a2.c_str(),
-                                    a11.c_str());
+                                    "skips/frame: invisible-draws=%.1f repeated-clears=%.1f "
+                                    "water-reflection=%.2f water-culled=%.1f shadow-culled=%.1f "
+                                    "lazy-resolves=%.1f "
+                                    "kept-state=%.1f "
+                                    "resolve-swaps=%.1f/%.1f present-from-surface=%.2f "
+                                    "materialize draw/clear/rclear/other=%.1f/%.1f/%.1f/%.1f skipped=%.1f "
+                                    "indexed-merged=%.1f",
+                                    g_invisible_draws_skipped.exchange(0) / 120.0,
+                                    g_repeated_clears_skipped.exchange(0) / 120.0,
+                                    g_water_reflections_skipped.exchange(0) / 120.0,
+                                    g_water_reflection_draws_culled.exchange(0) / 120.0,
+                                    g_shadow_draws_culled.exchange(0) / 120.0,
+
+                                    g_lazy_resolves_skipped.exchange(0) / 120.0,
+                                    g_draw_state_kept.exchange(0) / 120.0,
+                                    g_resolve_swaps_fast.exchange(0) / 120.0,
+                                    g_resolve_swaps_planned.exchange(0) / 120.0,
+                                    g_present_from_surface.exchange(0) / 120.0,
+                                    g_materializations[0].exchange(0) / 120.0,
+                                    g_materializations[1].exchange(0) / 120.0,
+                                    g_materializations[2].exchange(0) / 120.0,
+                                    g_materializations[3].exchange(0) / 120.0,
+                                    g_materializations_skipped.exchange(0) / 120.0,
+                                    g_indexed_draws_merged.exchange(0) / 120.0);
+                {
+                  std::string a2, a11;
+                  for (uint32_t i = 0; i < g_resolve_swap_rejects.size(); ++i) {
+                    if (const uint32_t n = g_resolve_swap_rejects[i].exchange(0))
+                      a2 += fmt::format(" r{}={:.1f}", i, n / 120.0);
+                    if (const uint32_t n = g_present_surface_rejects[i].exchange(0))
+                      a11 += fmt::format(" r{}={:.2f}", i, n / 120.0);
+                  }
+                  __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                                      "swap-rejects/frame:%s | present-rejects/frame:%s", a2.c_str(),
+                                      a11.c_str());
+                }
+                __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                                    "vertex-cache/frame: eligible draws=%.0f indices=%.0f rejected draws=%.0f indices=%.0f "
+                                    "reordered draws=%.0f",
+                                    g_vertex_cache_draws[1].exchange(0) / 120.0,
+                                    g_vertex_cache_indices[1].exchange(0) / 120.0,
+                                    g_vertex_cache_draws[0].exchange(0) / 120.0,
+                                    g_vertex_cache_indices[0].exchange(0) / 120.0,
+                                    g_vertex_cache_reordered_draws.exchange(0) / 120.0);
+                __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                                    "resolves/frame:%s reuse=%.1f/%.1f", top.c_str(),
+                                    g_resolve_reuse_hits.exchange(0) / 120.0,
+                                    g_resolve_reuse_candidates.exchange(0) / 120.0);
               }
-              __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
-                                  "vertex-cache/frame: eligible draws=%.0f indices=%.0f rejected draws=%.0f indices=%.0f "
-                                  "reordered draws=%.0f",
-                                  g_vertex_cache_draws[1].exchange(0) / 120.0,
-                                  g_vertex_cache_indices[1].exchange(0) / 120.0,
-                                  g_vertex_cache_draws[0].exchange(0) / 120.0,
-                                  g_vertex_cache_indices[0].exchange(0) / 120.0,
-                                  g_vertex_cache_reordered_draws.exchange(0) / 120.0);
-              __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
-                                  "resolves/frame:%s reuse=%.1f/%.1f", top.c_str(),
-                                  g_resolve_reuse_hits.exchange(0) / 120.0,
-                                  g_resolve_reuse_candidates.exchange(0) / 120.0);
-            }
-            {
-              std::vector<std::pair<uint32_t, uint32_t>> reasons;
-              for (uint32_t r = 0; r < g_rendering_split_reasons.size(); ++r)
-                if (const uint32_t n = g_rendering_split_reasons[r].exchange(0)) reasons.emplace_back(n, r);
-              std::sort(reasons.rbegin(), reasons.rend());
-              std::string top;
-              for (size_t i = 0; i < reasons.size() && i < 10; ++i)
-                top += fmt::format(" {:03X}={:.0f}", reasons[i].second, reasons[i].first / 120.0);
-              __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "split-reasons/frame:%s", top.c_str());
-            }
-            {
-              std::string top;
-              for (uint32_t r = 0; r < g_light_reuse_failures.size(); ++r)
-                if (const uint32_t n = g_light_reuse_failures[r].exchange(0)) top += fmt::format(" f{}={:.0f}", r, n / 120.0);
-              __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "light-reuse/frame:%s", top.c_str());
+              {
+                std::vector<std::pair<uint32_t, uint32_t>> reasons;
+                for (uint32_t r = 0; r < g_rendering_split_reasons.size(); ++r)
+                  if (const uint32_t n = g_rendering_split_reasons[r].exchange(0)) reasons.emplace_back(n, r);
+                std::sort(reasons.rbegin(), reasons.rend());
+                std::string top;
+                for (size_t i = 0; i < reasons.size() && i < 10; ++i)
+                  top += fmt::format(" {:03X}={:.0f}", reasons[i].second, reasons[i].first / 120.0);
+                __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "split-reasons/frame:%s", top.c_str());
+              }
+              {
+                std::string top;
+                for (uint32_t r = 0; r < g_light_reuse_failures.size(); ++r)
+                  if (const uint32_t n = g_light_reuse_failures[r].exchange(0)) top += fmt::format(" f{}={:.0f}", r, n / 120.0);
+                __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "light-reuse/frame:%s", top.c_str());
+              }
             }
             pipeline_report_frames_ = 0;
             pipelined_sync_waits_ = 0;
@@ -7309,31 +7349,72 @@ void Gta4NativeGraphicsSystem::FinishPresent(NativeCommand& command,
   UpdateDynamicDrawDistance();
 }
 
+#if REX_PLATFORM_ANDROID
+using ReportFrameNsFn = void (*)(int64_t);
+static ReportFrameNsFn ResolveReportFrameNs() {
+  static ReportFrameNsFn fn = []() -> ReportFrameNsFn {
+    void* sym = dlsym(RTLD_DEFAULT, "liberty_android_report_frame_ns");
+    if (!sym) {
+      if (void* main_handle = dlopen("libmain.so", RTLD_LAZY | RTLD_NOLOAD)) {
+        sym = dlsym(main_handle, "liberty_android_report_frame_ns");
+      }
+    }
+    return reinterpret_cast<ReportFrameNsFn>(sym);
+  }();
+  return fn;
+}
+#endif
+
 void Gta4NativeGraphicsSystem::UpdateDynamicDrawDistance() {
   // Steers gta4_draw_distance_dynamic_factor from the presented frame rate,
-  // measured over one-second windows. Short streaming hitches and single
-  // missed frames are not draw-distance load and used to swing the factor
-  // between 1.0 and the minimum every ~30 s: it now drops only while two
-  // windows in a row miss the 30 Hz target clearly, in small spaced steps,
-  // and climbs back once the last three seconds average near the target.
-  if (rex::cvar::GetFlagByName("gta4_dynamic_draw_distance") != "true") {
-    dynamic_draw_distance_factor_ = 1.0;
-    return;
-  }
+  // measured over one-second windows, scaled dynamically to gta4_frame_limit
+  // (30/40/60/120 Hz). Also feeds real wall-clock frame duration to ADPF.
   const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
   const uint64_t frequency = rex::chrono::Clock::QueryHostTickFrequency();
   const uint64_t last = dynamic_draw_distance_last_tick_;
   dynamic_draw_distance_last_tick_ = now;
   if (!last || !frequency) return;
-  const double interval_ms = double(now - last) * 1000.0 / double(frequency);
+  const uint64_t delta_ticks = now - last;
+  const double interval_ms = double(delta_ticks) * 1000.0 / double(frequency);
+#if REX_PLATFORM_ANDROID
+  if (interval_ms > 0.0 && interval_ms < 250.0) {
+    if (ReportFrameNsFn report = ResolveReportFrameNs()) {
+      const int64_t frame_ns = int64_t((double(delta_ticks) * 1'000'000'000.0) / double(frequency));
+      report(frame_ns);
+    }
+  }
+#endif
   if (interval_ms > 250.0) return;  // Loading screens, pauses.
+
+  thread_local uint32_t cvar_poll_countdown = 0;
+  thread_local bool dynamic_enabled = true;
+  thread_local double dynamic_minimum = 0.7;
+  thread_local uint32_t cached_frame_limit = 60;
+  if (cvar_poll_countdown == 0) {
+    cvar_poll_countdown = 30;
+    dynamic_enabled = rex::cvar::Query<bool>("gta4_dynamic_draw_distance");
+    dynamic_minimum =
+        std::clamp(rex::cvar::Query<double>("gta4_dynamic_draw_distance_min"), 0.25, 1.0);
+    cached_frame_limit = rex::cvar::Query<uint32_t>("gta4_frame_limit");
+  } else {
+    --cvar_poll_countdown;
+  }
+
   dynamic_draw_distance_interval_ms_ =
       dynamic_draw_distance_interval_ms_ * 0.9 + std::min(interval_ms, 100.0) * 0.1;
-  double minimum = 0.7;
-  try {
-    minimum = std::clamp(std::stod(rex::cvar::GetFlagByName("gta4_dynamic_draw_distance_min")), 0.25, 1.0);
-  } catch (...) {
+
+  if (!dynamic_enabled) {
+    dynamic_draw_distance_factor_ = 1.0;
+    UpdateFpsGuard(dynamic_draw_distance_interval_ms_, now, frequency);
+    return;
   }
+
+  const double target_fps = (cached_frame_limit == 0 || cached_frame_limit > 120)
+                                ? 60.0
+                                : double(std::max<uint32_t>(cached_frame_limit, 30u));
+  const double drop_fps_threshold = target_fps * 0.90;     // 27.0 @ 30 Hz, 54.0 @ 60 Hz
+  const double recover_fps_threshold = target_fps * 0.95;  // 28.5 @ 30 Hz, 57.0 @ 60 Hz
+
   double factor = dynamic_draw_distance_factor_;
   ++dynamic_draw_distance_window_frames_;
   dynamic_draw_distance_window_ms_ += std::min(interval_ms, 100.0);
@@ -7345,17 +7426,17 @@ void Gta4NativeGraphicsSystem::UpdateDynamicDrawDistance() {
     dynamic_draw_distance_window_frames_ = 0;
     dynamic_draw_distance_window_ms_ = 0.0;
     ++dynamic_draw_distance_windows_since_drop_;
-    if (fps[0] < 27.0 && fps[1] < 27.0) {
+    if (fps[0] < drop_fps_threshold && fps[1] < drop_fps_threshold) {
       if (dynamic_draw_distance_windows_since_drop_ >= 2) {
         factor -= 0.05;
         dynamic_draw_distance_windows_since_drop_ = 0;
       }
     } else if (dynamic_draw_distance_windows_since_drop_ >= 10 &&
-               (fps[0] + fps[1] + fps[2]) / 3.0 >= 28.5) {
+               (fps[0] + fps[1] + fps[2]) / 3.0 >= recover_fps_threshold) {
       factor += 0.02;
     }
   }
-  factor = std::clamp(factor, minimum, 1.0);
+  factor = std::clamp(factor, dynamic_minimum, 1.0);
   UpdateFpsGuard(dynamic_draw_distance_interval_ms_, now, frequency);
   if (std::abs(factor - dynamic_draw_distance_published_) >= 0.0099) {
     rex::cvar::SetFlagByName("gta4_draw_distance_dynamic_factor", fmt::format("{:.3f}", factor));
@@ -7397,13 +7478,23 @@ void Gta4NativeGraphicsSystem::UpdateFpsGuard(double interval_ms, uint64_t now, 
   const auto seconds_since = [&](uint64_t tick) {
     return tick ? double(now - tick) / double(frequency) : 0.0;
   };
-  // Recovery counts ~29 fps as on budget: a GPU-bound scene that settles just
-  // under 30 (one 50 ms frame every few seconds) otherwise never recovers
-  // and keeps shadows short indefinitely.
-  if (interval_ms > 36.0) {
+  thread_local uint32_t guard_limit_countdown = 0;
+  thread_local uint32_t guard_frame_limit = 60;
+  if (guard_limit_countdown == 0) {
+    guard_limit_countdown = 30;
+    guard_frame_limit = rex::cvar::Query<uint32_t>("gta4_frame_limit");
+  } else {
+    --guard_limit_countdown;
+  }
+  const double target_fps = (guard_frame_limit == 0 || guard_frame_limit > 120)
+                                ? 60.0
+                                : double(std::max<uint32_t>(guard_frame_limit, 30u));
+  const double target_ms = 1000.0 / target_fps;
+  // Exact 36.0 / 34.5 ms at 30 Hz; scales cleanly to 18.0 / 17.25 ms at 60 Hz.
+  if (interval_ms > target_ms * 1.08) {
     if (!fps_guard_slow_since_tick_) fps_guard_slow_since_tick_ = now;
     fps_guard_fast_since_tick_ = 0;
-  } else if (interval_ms <= 34.5) {
+  } else if (interval_ms <= target_ms * 1.035) {
     if (!fps_guard_fast_since_tick_) fps_guard_fast_since_tick_ = now;
     fps_guard_slow_since_tick_ = 0;
   } else {
@@ -7562,6 +7653,8 @@ Gta4NativeGraphicsSystem::SnapshotPipeline(const NativeCommand& command, bool dr
       std::pmr::polymorphic_allocator<NativePipelineState>(&snapshot_pool_), pipeline_state_);
   snapshot->render_targets = colors;
   snapshot->depth_stencil = depth;
+  snapshot->required_stream_mask_memo = 0;
+  snapshot->required_stream_mask_state = 0;
   last_pipeline_snapshot_ = std::move(snapshot);
   return last_pipeline_snapshot_;
 }
@@ -7646,6 +7739,7 @@ bool Gta4NativeGraphicsSystem::CoalesceStateCommand(const void* command, size_t 
       break;
   }
   const auto* bytes = static_cast<const uint8_t*>(command);
+  if (producer_pending_state_.capacity() < 2048) producer_pending_state_.reserve(2048);
   producer_pending_state_.insert(producer_pending_state_.end(), bytes, bytes + command_size);
   return true;
 }
@@ -9374,7 +9468,7 @@ bool Gta4NativeGraphicsSystem::GetOrCreatePersistentBuffer(
     barrier.buffer = block.buffer;
     barrier.offset = VkDeviceSize(reserved.offset);
     barrier.size = size;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, nullptr, 1, &barrier, 0,
                              nullptr); });
   }
@@ -9758,6 +9852,7 @@ void Gta4NativeGraphicsSystem::WriteWorkerRingConstants(NativeCommand& command,
   std::lock_guard lock(worker_ring_mutex_);
   if (!worker_constant_ring_.mapping) return;
   const bool partial = REXCVAR_GET(gta4_native_partial_constant_upload) && command.pipeline_state;
+  const bool disable_dof = REXCVAR_GET(gta4_disable_dof);
   // Dynamic uniform offsets need the device's alignment (64 on Adreno).
   const VkDeviceSize alignment = std::max<VkDeviceSize>(NativeConstantArenaAlignment(), 64);
   const auto place = [&](uint32_t kind, const std::shared_ptr<const ConstantStateVersion>& version,
@@ -9771,15 +9866,17 @@ void Gta4NativeGraphicsSystem::WriteWorkerRingConstants(NativeCommand& command,
         (version->materialized_bytes && version->materialized_bytes < bytes)) {
       return 0;
     }
+    const bool zero_dof = (kind == 1 && disable_dof && shader && SupportsSplitPostFx(shader->hash));
+    const uint32_t key_kind = kind | (zero_dof ? 0x80u : 0u);
     const uint64_t hash = version->content_hash ? version->content_hash : upload_hash;
     WorkerRingLast& last = worker_ring_last_[kind];
-    if (hash && last.version == version.get() && last.hash == hash && last.bytes == bytes) {
+    if (!zero_dof && hash && last.version == version.get() && last.hash == hash && last.bytes == bytes) {
       return last.offset;
     }
-    const WorkerRingKey key{hash, bytes, kind};
+    const WorkerRingKey key{hash, bytes, key_kind};
     if (hash) {
       if (const uint32_t* found = worker_ring_dedupe_.Find(key)) {
-        last = {version.get(), hash, bytes, *found};
+        if (!zero_dof) last = {version.get(), hash, bytes, *found};
         return *found;
       }
     }
@@ -9789,9 +9886,15 @@ void Gta4NativeGraphicsSystem::WriteWorkerRingConstants(NativeCommand& command,
     if (cursor + bytes > kWorkerRingSegmentBytes) return 0;
     const VkDeviceSize offset = VkDeviceSize(worker_ring_segment_) * kWorkerRingSegmentBytes + cursor;
     SwapGuestConstantWords(worker_constant_ring_.mapping + offset, materialized->data(), bytes);
+    if (zero_dof) {
+      constexpr size_t kDofBlurPixelOffset = kDofBlurSnapshotOffset - kPixelConstantsOffset;
+      if (bytes >= kDofBlurPixelOffset + 16) {
+        std::memset(worker_constant_ring_.mapping + offset + kDofBlurPixelOffset, 0, 16);
+      }
+    }
     worker_ring_cursor_ = cursor + bytes;
     if (hash) worker_ring_dedupe_.Insert(key, uint32_t(offset));
-    last = {version.get(), hash, bytes, uint32_t(offset)};
+    if (!zero_dof) last = {version.get(), hash, bytes, uint32_t(offset)};
     return uint32_t(offset);
   };
   const uint32_t vertex_offset =
@@ -14670,7 +14773,7 @@ bool Gta4NativeGraphicsSystem::RecordContentProbeImage(
   image_barrier.image = image;
   image_barrier.subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(barrier_aspect, mip_level, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, previous_synchronization.stages,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, previous_synchronization.stages,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                            &image_barrier); });
 
@@ -14725,7 +14828,7 @@ bool Gta4NativeGraphicsSystem::RecordContentProbeImage(
   image_barrier.dstAccessMask = previous_synchronization.access;
   image_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   image_barrier.newLayout = layout;
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            previous_synchronization.stages, 0, 0, nullptr, 0, nullptr, 1,
                            &image_barrier); });
   return true;
@@ -15292,7 +15395,7 @@ bool Gta4NativeGraphicsSystem::RecordLightStencilHistogramProbe(
   to_copy.image = image.resource.image;
   to_copy.subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(image.aspect, 0, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, previous_synchronization.stages,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, previous_synchronization.stages,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_copy); });
 
   VkBufferImageCopy copy{};
@@ -15323,7 +15426,7 @@ bool Gta4NativeGraphicsSystem::RecordLightStencilHistogramProbe(
   host_read.buffer = probe.buffer;
   host_read.offset = offset;
   host_read.size = copy_size;
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            previous_synchronization.stages | VK_PIPELINE_STAGE_HOST_BIT, 0, 0,
                            nullptr, 1, &host_read, 1, &restore); });
 
@@ -15460,7 +15563,7 @@ bool Gta4NativeGraphicsSystem::RecordLightColorDeltaProbe(VkCommandBuffer comman
   to_copy.image = image.resource.image;
   to_copy.subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, previous_synchronization.stages,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, previous_synchronization.stages,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_copy); });
 
   VkBufferImageCopy copy{};
@@ -15491,7 +15594,7 @@ bool Gta4NativeGraphicsSystem::RecordLightColorDeltaProbe(VkCommandBuffer comman
   host_read.buffer = probe.buffer;
   host_read.offset = offset;
   host_read.size = copy_size;
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            previous_synchronization.stages | VK_PIPELINE_STAGE_HOST_BIT, 0, 0,
                            nullptr, 1, &host_read, 1, &restore); });
 
@@ -15740,7 +15843,7 @@ bool Gta4NativeGraphicsSystem::RecordContentProbe(
       buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       buffer_barrier.buffer = content_probe_buffer_.buffer;
       buffer_barrier.size = VK_WHOLE_SIZE;
-      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &buffer_barrier, 0,
                                nullptr); });
     } else if (!content_probe_buffer_.room_light_inputs) {
@@ -15861,7 +15964,7 @@ bool Gta4NativeGraphicsSystem::RecordContentProbe(
     buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     buffer_barrier.buffer = content_probe_buffer_.buffer;
     buffer_barrier.size = VK_WHOLE_SIZE;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &buffer_barrier, 0,
                              nullptr); });
   } else if (!content_probe_buffer_.room_light_inputs) {
@@ -17170,8 +17273,14 @@ bool Gta4NativeGraphicsSystem::InitializeNativeRendererObjects() {
   native_pipeline_compiler_ = std::make_unique<NativePipelineCompilerState>();
   native_pipeline_compiler_->writer = std::make_unique<NativePipelineCompilerState::Writer>(1);
   native_pipeline_compiler_->checkpoint_tick.store(rex::chrono::Clock::QueryHostTickCount());
+#if REX_PLATFORM_ANDROID
+  const size_t compiler_workers =
+      std::clamp<size_t>(std::thread::hardware_concurrency() / 3, 2, 3);
+#else
+  const size_t compiler_workers = 1;
+#endif
   native_pipeline_compiler_->compiler = std::make_unique<NativePipelineCompilerState::Compiler>(
-      64, [this] { ScheduleNativePipelineCheckpoint(); });
+      96, [this] { ScheduleNativePipelineCheckpoint(); }, compiler_workers);
   LoadNativePipelineRecipes();
   ReplayNativePipelineRecipes();
   return true;
@@ -17205,8 +17314,10 @@ bool Gta4NativeGraphicsSystem::InitializeNativePipelineCache() {
         data && ValidateNativePipelineCacheData(*data, identity)) {
       initial_data = std::move(*data);
     } else if (data) {
-      REXLOG_WARN("gta4-native: ignoring incompatible pipeline cache {}",
+      REXLOG_WARN("gta4-native: ignoring & removing incompatible/corrupt pipeline cache {}",
                   native_pipeline_cache_path_.string());
+      std::error_code rm_ec;
+      std::filesystem::remove(native_pipeline_cache_path_, rm_ec);
     }
   }
 
@@ -17217,6 +17328,8 @@ bool Gta4NativeGraphicsSystem::InitializeNativePipelineCache() {
   const VkResult result = profile::CpuCall(profile::CpuOp::kDriverAllocation, [&] { return vulkan_device->functions().vkCreatePipelineCache(
       vulkan_device->device(), &create_info, nullptr, &native_pipeline_cache_); });
   if (result != VK_SUCCESS && !initial_data.empty()) {
+    std::error_code rm_ec;
+    std::filesystem::remove(native_pipeline_cache_path_, rm_ec);
     create_info.initialDataSize = 0;
     create_info.pInitialData = nullptr;
     const VkResult retry_result = profile::CpuCall(profile::CpuOp::kDriverAllocation, [&] { return vulkan_device->functions().vkCreatePipelineCache(
@@ -17225,7 +17338,7 @@ bool Gta4NativeGraphicsSystem::InitializeNativePipelineCache() {
       native_pipeline_cache_ = VK_NULL_HANDLE;
       return false;
     }
-    REXLOG_WARN("gta4-native: driver rejected stored pipeline cache; started empty");
+    REXLOG_WARN("gta4-native: driver rejected stored pipeline cache; removed and started empty");
   } else if (result != VK_SUCCESS) {
     native_pipeline_cache_ = VK_NULL_HANDLE;
     return false;
@@ -17305,6 +17418,28 @@ void Gta4NativeGraphicsSystem::SaveNativePipelineCache() try {
   REXLOG_WARN("gta4-native: pipeline checkpoint failed: {}", error.what());
 }
 
+void Gta4NativeGraphicsSystem::FlushPipelineCache() {
+  if (!native_pipeline_cache_) {
+    return;
+  }
+  const uint64_t gen = native_pipeline_cache_generation_.load(std::memory_order_acquire);
+  if (gen == native_pipeline_cache_saved_generation_) {
+    return;
+  }
+  if (native_pipeline_compiler_ && native_pipeline_compiler_->writer) {
+    native_pipeline_compiler_->writer->TakeCompleted();
+    native_pipeline_compiler_->writer->Enqueue(
+        0,
+        [this] {
+          SaveNativePipelineCache();
+          return true;
+        },
+        true);
+    return;
+  }
+  SaveNativePipelineCache();
+}
+
 void Gta4NativeGraphicsSystem::ScheduleNativePipelineCheckpoint() {
   if (!native_pipeline_compiler_ || !native_pipeline_compiler_->writer) {
     return;
@@ -17329,9 +17464,17 @@ void Gta4NativeGraphicsSystem::LoadNativePipelineRecipes() {
   }
   auto path = native_pipeline_cache_path_;
   path += ".recipes";
+  (void)ImportNativePipelineRecipesFile(path);
+}
+
+size_t Gta4NativeGraphicsSystem::ImportNativePipelineRecipesFile(const std::filesystem::path& path) {
+  if (!native_pipeline_compiler_ || path.empty()) {
+    return 0;
+  }
   const auto bytes = ReadBinaryFile(path);
   if (!bytes || bytes->size() < sizeof(NativePipelineRecipeFileHeader) || bytes->size() > 16777216) {
-    return;
+    REXLOG_WARN("gta4-native: skip recipe file {} (missing/bad size)", path.string());
+    return 0;
   }
   NativePipelineRecipeFileHeader header{};
   std::memcpy(&header, bytes->data(), sizeof(header));
@@ -17341,8 +17484,13 @@ void Gta4NativeGraphicsSystem::LoadNativePipelineRecipes() {
       header.count > NativePipelineCompilerState::kMaximumRecipes ||
       payload_size != header.count * sizeof(NativePipelineCompilerState::Record) ||
       header.checksum != XXH3_64bits(bytes->data() + sizeof(header), payload_size)) {
-    return;
+    REXLOG_WARN("gta4-native: skip recipe file {} schema={} build={:016X}!={:016X} rec={}!={} cnt={} cksum={:016X}",
+                path.string(), header.schema, header.build, NativePipelineRecipeBuildIdentity(),
+                header.record_size, sizeof(NativePipelineCompilerState::Record),
+                header.count, header.checksum);
+    return 0;
   }
+  size_t imported = 0;
   for (size_t offset = sizeof(header); offset < bytes->size();
        offset += sizeof(NativePipelineCompilerState::Record)) {
     NativePipelineCompilerState::Record record{};
@@ -17354,11 +17502,14 @@ void Gta4NativeGraphicsSystem::LoadNativePipelineRecipes() {
       // registered yet (or this descriptor backend selected yet) to retain its
       // learned recipe for a later loading boundary.
       std::lock_guard lock(native_pipeline_compiler_->records_mutex);
-      if (native_pipeline_compiler_->records.emplace(record.key, record.recipe).second) {
+      if (native_pipeline_compiler_->records.size() < NativePipelineCompilerState::kMaximumRecipes &&
+          native_pipeline_compiler_->records.emplace(record.key, record.recipe).second) {
         native_pipeline_compiler_->replay.push_back(record);
+        ++imported;
       }
     }
   }
+  return imported;
 }
 
 void Gta4NativeGraphicsSystem::ReplayNativePipelineRecipes() {
@@ -17532,9 +17683,13 @@ void Gta4NativeGraphicsSystem::StopNativePipelineCompiler() {
   if (!native_pipeline_compiler_) {
     return;
   }
-  native_pipeline_compiler_->compiler->Stop();
+  if (native_pipeline_compiler_->compiler) {
+    native_pipeline_compiler_->compiler->Stop();
+  }
   DrainNativePipelineCompiles();
-  native_pipeline_compiler_->writer->Stop();
+  if (native_pipeline_compiler_->writer) {
+    native_pipeline_compiler_->writer->Stop();
+  }
   SaveNativePipelineCache();
   native_pipeline_compiler_.reset();
 }
@@ -17726,16 +17881,13 @@ bool Gta4NativeGraphicsSystem::EnsureFrameUploadCapacity(
     const auto& state = *command.pipeline_state;
     const uint64_t declaration_hash = state.vertex_declaration_resource->content_hash;
     const uint64_t shader_hash = state.vertex_shader_resource->input_signature_hash;
-    std::array<bool, kVertexStreamCount> required_streams{};
-    if (!persistent_direct_upload && !GetRequiredVertexStreams(state, required_streams)) {
+    uint32_t required_stream_mask = 0;
+    if (!persistent_direct_upload && !GetRequiredVertexStreamMask(state, required_stream_mask)) {
       continue;
     }
-    for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
-      // Direct persistent uploads never consume the frame staging arena. Avoid
-      // constructing and inserting planning keys whose sizes would be ignored.
-      if (persistent_direct_upload || !required_streams[stream]) {
-        continue;
-      }
+    for (uint32_t stream_mask = persistent_direct_upload ? 0u : required_stream_mask;
+         stream_mask; stream_mask &= stream_mask - 1) {
+      const uint32_t stream = uint32_t(std::countr_zero(stream_mask));
       const auto& resource = command.vertex_buffers[stream];
       const auto& stream_state = state.vertex_streams[stream];
       if (!resource || resource->payload.empty() || !stream_state.stride) {
@@ -17973,16 +18125,13 @@ bool Gta4NativeGraphicsSystem::EnsureFrameUploadCapacityFast(
     const auto& state = *command.pipeline_state;
     const uint64_t declaration_hash = state.vertex_declaration_resource->content_hash;
     const uint64_t shader_hash = state.vertex_shader_resource->input_signature_hash;
-    std::array<bool, kVertexStreamCount> required_streams{};
-    if (!persistent_direct_upload && !GetRequiredVertexStreams(state, required_streams)) {
+    uint32_t required_stream_mask = 0;
+    if (!persistent_direct_upload && !GetRequiredVertexStreamMask(state, required_stream_mask)) {
       continue;
     }
-    for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
-      // Direct persistent uploads never consume the frame staging arena. Avoid
-      // constructing and inserting planning keys whose sizes would be ignored.
-      if (persistent_direct_upload || !required_streams[stream]) {
-        continue;
-      }
+    for (uint32_t stream_mask = persistent_direct_upload ? 0u : required_stream_mask;
+         stream_mask; stream_mask &= stream_mask - 1) {
+      const uint32_t stream = uint32_t(std::countr_zero(stream_mask));
       const auto& resource = command.vertex_buffers[stream];
       const auto& stream_state = state.vertex_streams[stream];
       if (!resource || resource->payload.empty() || !stream_state.stride) {
@@ -18127,7 +18276,7 @@ bool Gta4NativeGraphicsSystem::RecordNullImageInitialization(VkCommandBuffer com
     barrier.subresourceRange = ui::vulkan::util::InitializeSubresourceRange(
         VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layer_counts[index]);
   }
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
                            uint32_t(barriers.size()), barriers.data()); });
 
@@ -18147,7 +18296,7 @@ bool Gta4NativeGraphicsSystem::RecordNullImageInitialization(VkCommandBuffer com
     barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   }
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
       nullptr, uint32_t(barriers.size()), barriers.data()); });
@@ -18478,7 +18627,7 @@ void Gta4NativeGraphicsSystem::FlushTextureUploads(VkCommandBuffer command_buffe
       [&](VkPipelineStageFlags source, VkPipelineStageFlags destination,
           std::span<const VkImageMemoryBarrier> barriers) {
         profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] {
-          (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, source, destination, 0, 0, nullptr,
+          (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, source, destination, 0, 0, nullptr,
                                    0, nullptr, uint32_t(barriers.size()), barriers.data());
         });
       },
@@ -18855,7 +19004,7 @@ Gta4NativeGraphicsSystem::NativeTextureImage* Gta4NativeGraphicsSystem::GetOrCre
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image->resource.image;
     barrier.subresourceRange = initialization_range;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                              &barrier); });
 
@@ -18875,7 +19024,7 @@ Gta4NativeGraphicsSystem::NativeTextureImage* Gta4NativeGraphicsSystem::GetOrCre
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
         command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
         0, nullptr, 1, &barrier); });
@@ -19449,7 +19598,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
   // within a frame and published once at the end, so any earlier draw of this
   // batch is as valid a source as the previous one. Cleared wherever
   // previous_prepared_draw is.
-  std::array<const NativeCommand*, 16> prepared_draw_cache{};
+  std::array<const NativeCommand*, 64> prepared_draw_cache{};
   // With the worker's signatures on both draws, equal inputs are equal
   // signatures (a 64-bit hash of the same fields the full comparison reads).
   const auto prepared_inputs_equal = [](const NativeCommand& previous, const NativeCommand& next) {
@@ -19463,7 +19612,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
   };
   const bool use_prepared_draw_cache = REXCVAR_GET(gta4_native_prepared_binding_cache);
   const auto prepared_draw_slot = [](const NativeCommand& draw) {
-    if (draw.texture_inputs_signature) return size_t(draw.texture_inputs_signature >> 60);
+    if (draw.texture_inputs_signature) return size_t(draw.texture_inputs_signature >> 58);
     uint64_t hash = uint64_t(draw.used_texture_mask) * 0x9E3779B97F4A7C15ull;
     for (uint32_t mask = draw.used_texture_mask; mask; mask &= mask - 1) {
       const uint32_t stage = uint32_t(std::countr_zero(mask));
@@ -19471,12 +19620,22 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       hash = (hash ^ uint64_t(reinterpret_cast<uintptr_t>(draw.textures[stage].get()))) *
              0xBF58476D1CE4E5B9ull;
     }
-    return size_t(hash >> 60);
+    return size_t(hash >> 58);
   };
-  const bool reuse_prepared_bindings = !trace_reflections && !FireTraceConfig().enabled &&
-      !EmissionTraceConfig().pipeline_full_readback && !PhoneTraceConfig().enabled &&
-      REXCVAR_GET(gta4_native_light_color_delta_probe) != "room" &&
-      !CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeTranslucency);
+  const bool fire_trace_enabled = FireTraceConfig().enabled;
+  const uint32_t fire_trace_interval =
+      fire_trace_enabled ? std::max(1u, FireTraceConfig().interval) : 1u;
+  const bool emission_readback = EmissionTraceConfig().pipeline_full_readback;
+  const bool phone_trace_enabled = PhoneTraceConfig().enabled;
+  const bool phone_lineage_enabled = PhoneTraceConfig().lineage;
+  const bool vector_fonts_traced = ShouldTraceVectorFonts();
+  const bool room_light_probe_enabled =
+      REXCVAR_GET(gta4_native_light_color_delta_probe) == "room" && !room_light_probe_stop_requested_;
+  const bool translucency_diag_enabled =
+      CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeTranslucency);
+  const bool reuse_prepared_bindings = !trace_reflections && !fire_trace_enabled &&
+      !emission_readback && !phone_trace_enabled && !room_light_probe_enabled &&
+      !translucency_diag_enabled;
 
   const profile::CpuPhaseScope profile_phase(profile::CpuPhase::kTextures);
   const profile::CpuScope profile_scope(profile::CpuOp::kTexturePreparation);
@@ -19587,6 +19746,34 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
     cached_draws.reserve(draw_count);
   }
 
+  const bool indexed_stable_descriptors =
+      native_descriptor_backend_ == NativeDescriptorBackend::kIndexed && !native_descriptor_paging_;
+  if (indexed_stable_descriptors && draw_count > 0) {
+    if (!native_stable_image_descriptor_table_ || !native_stable_sampler_descriptor_table_ ||
+        !native_stable_image_descriptor_table_->IsLive(native_null_image_descriptor_) ||
+        !native_stable_sampler_descriptor_table_->IsLive(native_null_sampler_descriptor_)) {
+      return false;
+    }
+  }
+  std::array<VkDescriptorImageInfo, kShaderTextureCount> base_images_2d{};
+  std::array<VkDescriptorImageInfo, kShaderTextureCount> base_images_2d_array{};
+  std::array<VkDescriptorImageInfo, kShaderTextureCount> base_images_3d{};
+  std::array<VkDescriptorImageInfo, kShaderTextureCount> base_images_cube{};
+  std::array<VkDescriptorImageInfo, kShaderTextureCount> base_samplers{};
+  if (!indexed_stable_descriptors) {
+    for (uint32_t stage = 0; stage < kShaderTextureCount; ++stage) {
+      base_images_2d[stage] = {VK_NULL_HANDLE, null_texture_2d_.view,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      base_images_2d_array[stage] = {VK_NULL_HANDLE, null_texture_2d_array_.view,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      base_images_3d[stage] = {VK_NULL_HANDLE, null_texture_3d_.view,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      base_images_cube[stage] = {VK_NULL_HANDLE, null_texture_cube_.view,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      base_samplers[stage] = {null_sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    }
+  }
+
   const bool prefetch_commands = REXCVAR_GET(gta4_native_recorder_prefetch);
   for (size_t command_index = 0; command_index < texture_commands.size(); ++command_index) {
     if (prefetch_commands && command_index + 4 < texture_commands.size()) {
@@ -19643,7 +19830,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
     const NativeShader* alpha_card_pixel_shader =
         command.pipeline_state ? command.pipeline_state->pixel_shader_resource : nullptr;
     const bool trace_alpha_card =
-        CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeTranslucency) &&
+        translucency_diag_enabled &&
         ShouldCaptureDiagnosticFrame(submitted_frame) && alpha_card_pixel_shader &&
         IsAlphaTestRequested(command.fixed_function_state.alpha_test_enable,
                              command.fixed_function_state.alpha_function);
@@ -19654,30 +19841,48 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       alpha_card_category = ClassifyAlphaCardDiagnosticShader(alpha_card_pixel_shader->filename);
     }
 
-    std::array<VkDescriptorImageInfo, kShaderTextureCount> images_2d{};
-    std::array<VkDescriptorImageInfo, kShaderTextureCount> images_2d_array{};
-    std::array<VkDescriptorImageInfo, kShaderTextureCount> images_3d{};
-    std::array<VkDescriptorImageInfo, kShaderTextureCount> images_cube{};
-    std::array<VkDescriptorImageInfo, kShaderTextureCount> samplers{};
+    std::array<VkDescriptorImageInfo, kShaderTextureCount> images_2d;
+    std::array<VkDescriptorImageInfo, kShaderTextureCount> images_2d_array;
+    std::array<VkDescriptorImageInfo, kShaderTextureCount> images_3d;
+    std::array<VkDescriptorImageInfo, kShaderTextureCount> images_cube;
+    std::array<VkDescriptorImageInfo, kShaderTextureCount> samplers;
     std::array<uint64_t, kShaderTextureCount> image_lifetimes{};
+    if (!indexed_stable_descriptors) {
+      images_2d = base_images_2d;
+      images_2d_array = base_images_2d_array;
+      images_3d = base_images_3d;
+      images_cube = base_images_cube;
+      samplers = base_samplers;
+    }
     command.descriptor_page = UINT32_MAX;
     command.image_descriptor_epoch = 0;
     command.sampler_descriptor_epoch = 0;
     command.cached_descriptor_epoch = 0;
     command.descriptor_copy = active_descriptor_copy_;
-    command.texture_descriptor_indices.fill(0);
-    command.sampler_descriptor_indices.fill(0);
+    if (native_descriptor_backend_ == NativeDescriptorBackend::kIndexed && native_descriptor_paging_) {
+      command.texture_descriptor_indices.fill(0);
+      command.sampler_descriptor_indices.fill(0);
+    } else if (native_descriptor_backend_ == NativeDescriptorBackend::kIndexed) {
+      command.texture_descriptor_indices.fill(native_null_image_descriptor_.index);
+      command.sampler_descriptor_indices.fill(native_null_sampler_descriptor_.index);
+    } else {
+      for (uint32_t stage = 0; stage < kShaderTextureCount; ++stage) {
+        command.texture_descriptor_indices[stage] = stage;
+        command.sampler_descriptor_indices[stage] = stage;
+      }
+    }
     command.draw_descriptor_sets.fill(VK_NULL_HANDLE);
     command.binding_realization.fill(NativeBindingRealization::kUnused);
     command.room_light_input_bindings.reset();
-    const bool capture_bulb_bindings = EmissionTraceConfig().pipeline_full_readback &&
+    const bool capture_bulb_bindings = emission_readback &&
         !bulb_full_frame_ && EmissionTraceActive(submitted_frame) && command.pipeline_state &&
         command.pipeline_state->pixel_shader_resource &&
         IsBulbInterferenceFamily(command.pipeline_state->pixel_shader_resource->hash, command.pipeline_state->pixel_shader_resource->filename);
-    const bool capture_fire_bindings = FireTraceConfig().enabled &&
-        (command.fire_trace || submitted_frame % FireTraceConfig().interval == 0);
-    if (capture_fire_bindings || capture_bulb_bindings || TvCommandRole(command) || (PhoneTraceConfig().lineage && command.phone_trace) ||
-        (REXCVAR_GET(gta4_native_light_color_delta_probe) == "room" && !room_light_probe_stop_requested_ &&
+    const bool capture_fire_bindings = fire_trace_enabled &&
+        (command.fire_trace || submitted_frame % fire_trace_interval == 0);
+    if (capture_fire_bindings || capture_bulb_bindings || TvCommandRole(command) ||
+        (phone_lineage_enabled && command.phone_trace) ||
+        (room_light_probe_enabled &&
          command.pipeline_state && command.pipeline_state->pixel_shader_resource &&
          IsDeferredLightShaderFilename(command.pipeline_state->pixel_shader_resource->filename))) {
       command.room_light_input_bindings =
@@ -19688,37 +19893,13 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
     command.guest_null_texture_mask = 0;
     command.failed_texture_mask = 0;
     command.bindings_prepared = false;
-    for (uint32_t stage = 0; stage < kShaderTextureCount; ++stage) {
-      images_2d[stage] = {VK_NULL_HANDLE, null_texture_2d_.view,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-      images_2d_array[stage] = {VK_NULL_HANDLE, null_texture_2d_array_.view,
-                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-      images_3d[stage] = {VK_NULL_HANDLE, null_texture_3d_.view,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-      images_cube[stage] = {VK_NULL_HANDLE, null_texture_cube_.view,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-      samplers[stage] = {null_sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-      if (native_descriptor_backend_ == NativeDescriptorBackend::kIndexed && native_descriptor_paging_) {
-        command.texture_descriptor_indices[stage] = 0;
-        command.sampler_descriptor_indices[stage] = 0;
-      } else if (native_descriptor_backend_ == NativeDescriptorBackend::kIndexed) {
-        if (!native_stable_image_descriptor_table_ || !native_stable_sampler_descriptor_table_ ||
-            !native_stable_image_descriptor_table_->IsLive(native_null_image_descriptor_) ||
-            !native_stable_sampler_descriptor_table_->IsLive(native_null_sampler_descriptor_)) {
-          return false;
-        }
-        command.texture_descriptor_indices[stage] = native_null_image_descriptor_.index;
-        command.sampler_descriptor_indices[stage] = native_null_sampler_descriptor_.index;
-      } else {
-        command.texture_descriptor_indices[stage] = stage;
-        command.sampler_descriptor_indices[stage] = stage;
-      }
-
-      NativeSampler* sampler = nullptr;
+    for (uint32_t used_mask = command.used_texture_mask; used_mask; used_mask &= used_mask - 1) {
+      const uint32_t stage = uint32_t(std::countr_zero(used_mask));
+      if (stage >= kShaderTextureCount) break;
       const uint32_t stage_bit = 1u << stage;
-      const bool required = (command.used_texture_mask & stage_bit) != 0;
-      NativeTextureImage* image = required
-          ? prepared_image(command.textures[stage]) : nullptr;
+      const bool required = true;
+      NativeSampler* sampler = nullptr;
+      NativeTextureImage* image = prepared_image(command.textures[stage]);
       if (image && command.temporal_scene_binding && command.temporal_scene_stage == stage)
         image = command.temporal_scene_binding;
       if (image == command.temporal_scene_binding && image) {
@@ -19729,31 +19910,33 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       }
       if (image) {
         VkImageView image_view = image->resource.view;
-        image_lifetimes[stage] = image->descriptor_lifetime;
-        if (!prepared_texture_views_.empty()) {
-          if (const auto swapped = prepared_texture_views_.find(image);
-              swapped != prepared_texture_views_.end()) {
-            image_view = swapped->second.view;
-            image_lifetimes[stage] = swapped->second.lifetime;
-          }
-        }
-        switch (image->source->info.dimension) {
-          case xenos::DataDimension::k3D:
-            images_3d[stage].imageView = image_view;
-            break;
-          case xenos::DataDimension::kCube:
-            images_cube[stage].imageView = image_view;
-            break;
-          case xenos::DataDimension::k2DOrStacked:
-            if (image->source->info.is_stacked) {
-              images_2d_array[stage].imageView = image_view;
-            } else {
-              images_2d[stage].imageView = image_view;
+        if (!indexed_stable_descriptors) {
+          image_lifetimes[stage] = image->descriptor_lifetime;
+          if (!prepared_texture_views_.empty()) {
+            if (const auto swapped = prepared_texture_views_.find(image);
+                swapped != prepared_texture_views_.end()) {
+              image_view = swapped->second.view;
+              image_lifetimes[stage] = swapped->second.lifetime;
             }
-            break;
-          default:
-            images_2d[stage].imageView = image_view;
-            break;
+          }
+          switch (image->source->info.dimension) {
+            case xenos::DataDimension::k3D:
+              images_3d[stage].imageView = image_view;
+              break;
+            case xenos::DataDimension::kCube:
+              images_cube[stage].imageView = image_view;
+              break;
+            case xenos::DataDimension::k2DOrStacked:
+              if (image->source->info.is_stacked) {
+                images_2d_array[stage].imageView = image_view;
+              } else {
+                images_2d[stage].imageView = image_view;
+              }
+              break;
+            default:
+              images_2d[stage].imageView = image_view;
+              break;
+          }
         }
         NativeSamplerKey effective_sampler_key{};
         auto& memo = sampler_memo[stage];
@@ -19768,7 +19951,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
             memo.sampler_index = size_t(sampler - native_samplers_.data()); memo.effective = effective_sampler_key;
           }
         }
-        if (sampler) {
+        if (sampler && !indexed_stable_descriptors) {
           samplers[stage].sampler = sampler->sampler;
         }
         if (IsHoveGantryGeometryCandidate(command)) {
@@ -19971,7 +20154,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
               effective_sampler_key.lod_bias, effective_sampler_key.mip_min_level,
               effective_sampler_key.mip_max_level);
         }
-        if (image->source->vector_font_replacement && ShouldTraceVectorFonts()) {
+        if (image->source->vector_font_replacement && vector_fonts_traced) {
           static std::atomic<uint64_t> font_descriptor_trace_count{0};
           const uint64_t trace = ++font_descriptor_trace_count;
           if (trace <= 96) {
@@ -19981,7 +20164,8 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
                 "texture-index={} sampler-index={}",
                 trace, stage, image->source->vector_font_id, image->source->handle,
                 image->source->generation, uint32_t(image->source->info.dimension),
-                fmt::ptr(image->resource.view), fmt::ptr(samplers[stage].sampler), !sampler,
+                fmt::ptr(image->resource.view),
+                fmt::ptr(sampler ? sampler->sampler : null_sampler_), !sampler,
                 command.texture_descriptor_indices[stage],
                 command.sampler_descriptor_indices[stage]);
           }
@@ -20031,7 +20215,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
         binding.texture_stage = stage;
         binding.image = image ? image->resource.image : VK_NULL_HANDLE;
         binding.view = image ? image->resource.view : null_texture_2d_.view;
-        binding.sampler = samplers[stage].sampler;
+        binding.sampler = sampler ? sampler->sampler : null_sampler_;
         binding.image_lifetime = image ? image->descriptor_lifetime : 0;
         if (sampler) binding.sampler_info = sampler->creation_info;
       }
@@ -21482,8 +21666,16 @@ NativeAttachmentUsage Gta4NativeGraphicsSystem::GetRenderingTargetUsage(
 bool Gta4NativeGraphicsSystem::TransitionRenderingTarget(VkCommandBuffer command_buffer,
                                                          NativeRenderingTarget& target) {
   auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
-  const auto& dfn = vulkan_provider->vulkan_device()->functions();
-  const bool skip_same_layout = REXCVAR_GET(gta4_native_skip_attachment_barriers);
+  const ui::vulkan::VulkanDevice* vulkan_device = vulkan_provider->vulkan_device();
+  const auto& dfn = vulkan_device->functions();
+  const bool skip_same_layout =
+      REXCVAR_GET(gta4_native_skip_attachment_barriers) &&
+      vulkan_device->properties().driverID == VK_DRIVER_ID_MESA_TURNIP;
+  std::array<VkImageMemoryBarrier, kRenderTargetCount + 1> barriers{};
+  uint32_t barrier_count = 0;
+  VkPipelineStageFlags src_stages = 0;
+  VkPipelineStageFlags dst_stages = 0;
+
   for (uint32_t index = 0; index < kRenderTargetCount; ++index) {
     if ((target.color_attachment_mask & (1u << index)) == 0) {
       continue;
@@ -21497,7 +21689,7 @@ bool Gta4NativeGraphicsSystem::TransitionRenderingTarget(VkCommandBuffer command
     }
     const NativeImageLayoutSynchronization source_synchronization =
         ImageLayoutSynchronization(image->layout, image->aspect);
-    VkImageMemoryBarrier barrier{};
+    VkImageMemoryBarrier& barrier = barriers[barrier_count++];
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.srcAccessMask = source_synchronization.access;
     barrier.dstAccessMask =
@@ -21509,9 +21701,8 @@ bool Gta4NativeGraphicsSystem::TransitionRenderingTarget(VkCommandBuffer command
     barrier.image = image->resource.image;
     barrier.subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, source_synchronization.stages,
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0,
-                             nullptr, 1, &barrier); });
+    src_stages |= source_synchronization.stages;
+    dst_stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     image->layout = barrier.newLayout;
   }
   if (target.depth_stencil_attachment_active && target.depth_surface &&
@@ -21520,7 +21711,7 @@ bool Gta4NativeGraphicsSystem::TransitionRenderingTarget(VkCommandBuffer command
     NativeSurfaceImage& image = *target.depth_surface;
     const NativeImageLayoutSynchronization source_synchronization =
         ImageLayoutSynchronization(image.layout, image.aspect);
-    VkImageMemoryBarrier barrier{};
+    VkImageMemoryBarrier& barrier = barriers[barrier_count++];
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.srcAccessMask = source_synchronization.access;
     barrier.dstAccessMask =
@@ -21532,11 +21723,18 @@ bool Gta4NativeGraphicsSystem::TransitionRenderingTarget(VkCommandBuffer command
     barrier.image = image.resource.image;
     barrier.subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(image.aspect, 0, 1, 0, 1);
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
-        command_buffer, source_synchronization.stages,
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0,
-        0, nullptr, 0, nullptr, 1, &barrier); });
+    src_stages |= source_synchronization.stages;
+    dst_stages |=
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     image.layout = barrier.newLayout;
+  }
+  if (barrier_count > 0) {
+    if (!src_stages) src_stages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] {
+      return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
+          command_buffer, src_stages, dst_stages, 0, 0, nullptr, 0, nullptr, barrier_count,
+          barriers.data());
+    });
   }
   return true;
 }
@@ -22030,14 +22228,14 @@ VkPipeline Gta4NativeGraphicsSystem::GetOrCreatePipeline(
   if (user_pointer) {
     key.vertex_strides[0] = user_pointer_stride;
   } else {
-    std::array<bool, kVertexStreamCount> required_streams{};
-    if (!GetRequiredVertexStreams(state, required_streams)) {
+    uint32_t required_stream_mask = 0;
+    if (!GetRequiredVertexStreamMask(state, required_stream_mask)) {
       return reject("vertex-stream-requirements");
     }
-    for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
-      if (required_streams[stream]) {
-        key.vertex_strides[stream] = state.vertex_streams[stream].stride;
-      }
+    for (uint32_t stream_mask = required_stream_mask; stream_mask;
+         stream_mask &= stream_mask - 1) {
+      const uint32_t stream = uint32_t(std::countr_zero(stream_mask));
+      key.vertex_strides[stream] = state.vertex_streams[stream].stride;
     }
   }
   // These masks are set dynamically before every draw and must not multiply
@@ -23018,12 +23216,35 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
     if (!version || version->byte_size != required_size) return false;
     auto& bindings = frame_constant_arenas_[active_frame_slot_].immutable_bindings;
     uint32_t write_bytes = UINT32_MAX;
-    if (REXCVAR_GET(gta4_native_partial_constant_upload) && command.pipeline_state) {
-      const NativeShader* shader = kind == NativeConstantBufferKind::kVertex
-                                       ? command.pipeline_state->vertex_shader_resource
-                                       : command.pipeline_state->pixel_shader_resource;
+    const NativeShader* stage_shader = nullptr;
+    if (command.pipeline_state) {
+      stage_shader = kind == NativeConstantBufferKind::kVertex
+                         ? command.pipeline_state->vertex_shader_resource
+                         : command.pipeline_state->pixel_shader_resource;
+    }
+    if (frame_cvars_.partial_constant_upload && stage_shader) {
       // 256-byte steps bound the number of distinct uploads per version.
-      write_bytes = NativeConstantUploadPrefix(shader, required_size);
+      write_bytes = NativeConstantUploadPrefix(stage_shader, required_size);
+    }
+    const bool zero_dof = (kind == NativeConstantBufferKind::kPixel && frame_cvars_.disable_dof &&
+                           stage_shader && SupportsSplitPostFx(stage_shader->hash));
+    if (zero_dof) {
+      bytes = profile::CpuCall(profile::CpuOp::kConstantMaterialize,
+          [&] { return AuthoritativeConstantState::MaterializeView(version); });
+      if (!bytes || bytes->size() != version->byte_size) return false;
+      const size_t written = std::min<size_t>(write_bytes, bytes->size());
+      const uint64_t identity = uint64_t(reinterpret_cast<uintptr_t>(version.get())) ^ 0x444F463000000000ull;
+      if (!GetOrCreateFrameConstantBuffer(kind, identity,
+                                          std::span<const uint8_t>(bytes->data(), written), true,
+                                          allocation, bytes->size())) {
+        return false;
+      }
+      constexpr size_t kDofBlurPixelOffset = kDofBlurSnapshotOffset - kPixelConstantsOffset;
+      if (allocation.mapping && written >= kDofBlurPixelOffset + 16) {
+        std::memset(allocation.mapping + kDofBlurPixelOffset, 0, 16);
+      }
+      AddNativeGpuProfileCounter(performance::Counter::kConstantBindingUploads);
+      return true;
     }
     const auto result = bindings.Bind(kind, version, allocation, bytes,
         [](const auto& v) {
@@ -23047,7 +23268,7 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
       AddNativeGpuProfileCounter(performance::Counter::kConstantContentHits);
     else if (result == Binding::Result::kUploaded)
       AddNativeGpuProfileCounter(performance::Counter::kConstantBindingUploads);
-    if (result != Binding::Result::kFailure && REXCVAR_GET(gta4_validate_native_hot_caches)) {
+    if (result != Binding::Result::kFailure && frame_cvars_.validate_hot_caches) {
       const auto* original = AuthoritativeConstantState::MaterializeView(version);
       std::vector<uint8_t> expected(original ? original->size() : 0);
       if (original) CopyGuestWordsToHost(expected.data(), original->data(), original->size());
@@ -23078,9 +23299,8 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
     ring_allocation(command.worker_pixel_constants_offset, pixel_constants_allocation);
     vertex_constants = command.shader_state->vertex_constants->materialized.get();
     pixel_constants = command.shader_state->pixel_constants->materialized.get();
-    if (REXCVAR_GET(gta4_native_worker_constant_ring_validate)) {
-      const bool partial =
-          REXCVAR_GET(gta4_native_partial_constant_upload) && command.pipeline_state;
+    if (frame_cvars_.worker_constant_ring_validate) {
+      const bool partial = frame_cvars_.partial_constant_upload && command.pipeline_state;
       const auto check = [&](const std::vector<uint8_t>* source, const NativeShader* shader,
                              size_t bank_size, const uint8_t* ring) {
         const size_t bytes = partial ? NativeConstantUploadPrefix(shader, bank_size) : bank_size;
@@ -23497,7 +23717,7 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
   const int32_t bottom = ScaleCoordinateCeil(logical_bottom, logical_height, height);
   scissor.offset = {left, top};
   scissor.extent = {uint32_t(right - left), uint32_t(bottom - top)};
-  if (viewport_selection.empty || REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1) {
+  if (viewport_selection.empty || frame_cvars_.debug_gpu_attribution == 1) {
     scissor = {};
   }
   if (native_draw_state_cache_.UpdateScissor(
@@ -23537,11 +23757,11 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
   }
   const float depth_bias_constant =
       std::bit_cast<float>(fixed.depth_bias_bits) * draw_util::kD3D10PolygonOffsetFactorFloat24 *
-      float(REXCVAR_GET(gta4_native_depth_bias_constant_scale));
+      float(frame_cvars_.depth_bias_constant_scale);
   const float depth_bias_slope = std::bit_cast<float>(fixed.slope_scaled_depth_bias_bits) *
                                  xenos::kPolygonOffsetScaleSubpixelUnit *
                                  NativeResolutionDepthBiasScale(viewport_scale_x, viewport_scale_y) *
-                                 float(REXCVAR_GET(gta4_native_depth_bias_slope_scale));
+                                 float(frame_cvars_.depth_bias_slope_scale);
   if (native_draw_state_cache_.UpdateDepthBias(
           {std::bit_cast<uint32_t>(depth_bias_constant), std::bit_cast<uint32_t>(0.0f),
            std::bit_cast<uint32_t>(depth_bias_slope)})) {
@@ -23757,9 +23977,9 @@ bool Gta4NativeGraphicsSystem::RecordPrimitiveUpBatch(
   const VkDeviceSize default_vertex_offset = 0;
   BindNativeVertexBuffer(command_buffer, kDefaultVertexBinding, default_vertex_buffer, default_vertex_offset);
   BindNativeVertexBuffer(command_buffer, 0, vertices.buffer, vertices.offset);
-  dfn.vkCmdBindIndexBuffer(command_buffer, indices.buffer, indices.offset, VK_INDEX_TYPE_UINT32);
+  BindNativeIndexBuffer(command_buffer, indices.buffer, indices.offset, VK_INDEX_TYPE_UINT32);
   ObserveNativeGpuProfileDraw(first, pipeline, target.samples, 0, uint32_t(index_count));
-  if (REXCVAR_GET(gta4_native_debug_gpu_attribution) != 2) dfn.vkCmdDrawIndexed(command_buffer, uint32_t(index_count), 1, 0, 0, 0);
+  if (frame_cvars_.debug_gpu_attribution != 2) dfn.vkCmdDrawIndexed(command_buffer, uint32_t(index_count), 1, 0, 0, 0);
   TraceModernShaderDraw(first, target);
   return true;
 }
@@ -24084,15 +24304,16 @@ bool Gta4NativeGraphicsSystem::RecordPrimitiveUp(VkCommandBuffer command_buffer,
   profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return BindNativeVertexBuffer(command_buffer, 0, vertex_buffer, vertex_offset); });
   if (draw.primitive_type == uint32_t(xenos::PrimitiveType::kRectangleList)) {
     const uint32_t rectangle_count = host_vertex_count / 4;
+    const bool emit_draw = !frame_cvars_.debug_gpu_attribution || frame_cvars_.debug_gpu_attribution == 1;
     for (uint32_t rectangle = 0; rectangle < rectangle_count; ++rectangle) {
       ObserveNativeGpuProfileDraw(command, pipeline, target.samples, 4, 0);
-      profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!REXCVAR_GET(gta4_native_debug_gpu_attribution) || REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1) dfn.vkCmdDraw(command_buffer, 4, 1, rectangle * 4, 0); });
+      profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (emit_draw) dfn.vkCmdDraw(command_buffer, 4, 1, rectangle * 4, 0); });
     }
   } else if (draw.primitive_type == uint32_t(xenos::PrimitiveType::kQuadList)) {
-    profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return dfn.vkCmdBindIndexBuffer(command_buffer, quad_list_indices.buffer, quad_list_indices.offset,
+    profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return BindNativeIndexBuffer(command_buffer, quad_list_indices.buffer, quad_list_indices.offset,
                              VK_INDEX_TYPE_UINT32); });
     ObserveNativeGpuProfileDraw(command, pipeline, target.samples, 0, quad_list_index_count);
-    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!REXCVAR_GET(gta4_native_debug_gpu_attribution) || REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1) dfn.vkCmdDrawIndexed(command_buffer, quad_list_index_count, 1, 0, 0, 0); });
+    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!frame_cvars_.debug_gpu_attribution || frame_cvars_.debug_gpu_attribution == 1) dfn.vkCmdDrawIndexed(command_buffer, quad_list_index_count, 1, 0, 0, 0); });
   } else if (draw.primitive_type == uint32_t(xenos::PrimitiveType::kTriangleFan)) {
     if (host_vertex_count < 3) return true;
     const uint64_t count = uint64_t(host_vertex_count - 2) * 3;
@@ -24101,22 +24322,27 @@ bool Gta4NativeGraphicsSystem::RecordPrimitiveUp(VkCommandBuffer command_buffer,
     if (!AllocateUpload(count * sizeof(uint32_t), alignof(uint32_t), indices, NativeUploadKind::kIndex) ||
         !WriteNativeSequentialFan({reinterpret_cast<uint32_t*>(indices.mapping), size_t(count)},
                                   host_vertex_count)) return fail("triangle-fan-upload");
-    dfn.vkCmdBindIndexBuffer(command_buffer, indices.buffer, indices.offset, VK_INDEX_TYPE_UINT32);
+    BindNativeIndexBuffer(command_buffer, indices.buffer, indices.offset, VK_INDEX_TYPE_UINT32);
     ObserveNativeGpuProfileDraw(command, pipeline, target.samples, 0, uint32_t(count));
-    if (REXCVAR_GET(gta4_native_debug_gpu_attribution) != 2) dfn.vkCmdDrawIndexed(command_buffer, uint32_t(count), 1, 0, 0, 0);
+    if (frame_cvars_.debug_gpu_attribution != 2) dfn.vkCmdDrawIndexed(command_buffer, uint32_t(count), 1, 0, 0, 0);
   } else {
     ObserveNativeGpuProfileDraw(command, pipeline, target.samples, host_vertex_count, 0);
-    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!REXCVAR_GET(gta4_native_debug_gpu_attribution) || REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1) dfn.vkCmdDraw(command_buffer, host_vertex_count, 1, 0, 0); });
+    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!frame_cvars_.debug_gpu_attribution || frame_cvars_.debug_gpu_attribution == 1) dfn.vkCmdDraw(command_buffer, host_vertex_count, 1, 0, 0); });
   }
   TraceModernShaderDraw(command, target);
   return true;
 }
 
-bool Gta4NativeGraphicsSystem::GetRequiredVertexStreams(
-    const NativePipelineState& state,
-    std::array<bool, kVertexStreamCount>& required_streams) const {
-  required_streams.fill(false);
+bool Gta4NativeGraphicsSystem::GetRequiredVertexStreamMask(const NativePipelineState& state,
+                                                           uint32_t& mask) const {
+  if (state.required_stream_mask_state != 0) {
+    mask = state.required_stream_mask_memo;
+    return state.required_stream_mask_state == 1;
+  }
+  mask = 0;
   if (!state.vertex_shader_resource || !state.vertex_declaration_resource) {
+    state.required_stream_mask_memo = 0;
+    state.required_stream_mask_state = 2;
     return false;
   }
 
@@ -24133,9 +24359,27 @@ bool Gta4NativeGraphicsSystem::GetRequiredVertexStreams(
       continue;
     }
     if (matching_element->stream >= kVertexStreamCount) {
+      state.required_stream_mask_memo = 0;
+      state.required_stream_mask_state = 2;
       return false;
     }
-    required_streams[matching_element->stream] = true;
+    mask |= uint32_t(1) << matching_element->stream;
+  }
+  state.required_stream_mask_memo = mask;
+  state.required_stream_mask_state = 1;
+  return true;
+}
+
+bool Gta4NativeGraphicsSystem::GetRequiredVertexStreams(
+    const NativePipelineState& state,
+    std::array<bool, kVertexStreamCount>& required_streams) const {
+  required_streams.fill(false);
+  uint32_t mask = 0;
+  if (!GetRequiredVertexStreamMask(state, mask)) {
+    return false;
+  }
+  for (uint32_t m = mask; m; m &= m - 1) {
+    required_streams[uint32_t(std::countr_zero(m))] = true;
   }
   return true;
 }
@@ -24182,14 +24426,13 @@ bool Gta4NativeGraphicsSystem::RecordPrimitive(VkCommandBuffer command_buffer,
   const VkBuffer upload_buffer = upload_buffer_.buffer;
   const VkDeviceSize default_vertex_offset = 0;
   profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return BindNativeVertexBuffer(command_buffer, kDefaultVertexBinding, upload_buffer, default_vertex_offset); });
-  std::array<bool, kVertexStreamCount> required_streams{};
-  if (!GetRequiredVertexStreams(*command.pipeline_state, required_streams)) {
+  uint32_t required_stream_mask = 0;
+  if (!GetRequiredVertexStreamMask(*command.pipeline_state, required_stream_mask)) {
     return fail("vertex-input-layout");
   }
-  for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
-    if (!required_streams[stream]) {
-      continue;
-    }
+  for (uint32_t stream_mask = required_stream_mask; stream_mask;
+       stream_mask &= stream_mask - 1) {
+    const uint32_t stream = uint32_t(std::countr_zero(stream_mask));
     const auto& stream_state = command.pipeline_state->vertex_streams[stream];
     const auto& resource = command.vertex_buffers[stream];
     if (!stream_state.stride || !resource || stream_state.offset >= resource->payload.size()) {
@@ -24243,10 +24486,10 @@ bool Gta4NativeGraphicsSystem::RecordPrimitive(VkCommandBuffer command_buffer,
       *(indices++) = vertex + 2;
       *(indices++) = vertex + 3;
     }
-    profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return dfn.vkCmdBindIndexBuffer(command_buffer, indices_allocation.buffer, indices_allocation.offset,
+    profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return BindNativeIndexBuffer(command_buffer, indices_allocation.buffer, indices_allocation.offset,
                              VK_INDEX_TYPE_UINT32); });
     ObserveNativeGpuProfileDraw(command, pipeline, target.samples, 0, index_count);
-    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!REXCVAR_GET(gta4_native_debug_gpu_attribution) || REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1) dfn.vkCmdDrawIndexed(command_buffer, index_count, 1, 0, int32_t(draw.start_vertex), 0); });
+    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!frame_cvars_.debug_gpu_attribution || frame_cvars_.debug_gpu_attribution == 1) dfn.vkCmdDrawIndexed(command_buffer, index_count, 1, 0, int32_t(draw.start_vertex), 0); });
   } else if (draw.primitive_type == uint32_t(xenos::PrimitiveType::kTriangleFan)) {
     if (draw.vertex_count < 3) return true;
     const uint64_t count = uint64_t(draw.vertex_count - 2) * 3;
@@ -24255,12 +24498,12 @@ bool Gta4NativeGraphicsSystem::RecordPrimitive(VkCommandBuffer command_buffer,
     if (!AllocateUpload(count * sizeof(uint32_t), alignof(uint32_t), indices, NativeUploadKind::kIndex) ||
         !WriteNativeSequentialFan({reinterpret_cast<uint32_t*>(indices.mapping), size_t(count)},
                                   draw.vertex_count, draw.start_vertex)) return fail("triangle-fan-upload");
-    dfn.vkCmdBindIndexBuffer(command_buffer, indices.buffer, indices.offset, VK_INDEX_TYPE_UINT32);
+    BindNativeIndexBuffer(command_buffer, indices.buffer, indices.offset, VK_INDEX_TYPE_UINT32);
     ObserveNativeGpuProfileDraw(command, pipeline, target.samples, 0, uint32_t(count));
-    if (REXCVAR_GET(gta4_native_debug_gpu_attribution) != 2) dfn.vkCmdDrawIndexed(command_buffer, uint32_t(count), 1, 0, 0, 0);
+    if (frame_cvars_.debug_gpu_attribution != 2) dfn.vkCmdDrawIndexed(command_buffer, uint32_t(count), 1, 0, 0, 0);
   } else {
     ObserveNativeGpuProfileDraw(command, pipeline, target.samples, draw.vertex_count, 0);
-    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!REXCVAR_GET(gta4_native_debug_gpu_attribution) || REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1) dfn.vkCmdDraw(command_buffer, draw.vertex_count, 1, draw.start_vertex, 0); });
+    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!frame_cvars_.debug_gpu_attribution || frame_cvars_.debug_gpu_attribution == 1) dfn.vkCmdDraw(command_buffer, draw.vertex_count, 1, draw.start_vertex, 0); });
   }
   TraceModernShaderDraw(command, target);
   return true;
@@ -24274,10 +24517,21 @@ void Gta4NativeGraphicsSystem::BindNativeVertexBuffer(VkCommandBuffer command_bu
   const bool changed = native_draw_state_cache_.UpdateVertexBuffer(
       NativeVulkanHandleIdentity(command_buffer), binding, NativeVulkanHandleIdentity(buffer),
       uint64_t(offset));
-  if (!changed && REXCVAR_GET(gta4_native_dedupe_vertex_bindings)) return;
+  if (!changed && frame_cvars_.dedupe_vertex_bindings) return;
   auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
   vulkan_provider->vulkan_device()->functions().vkCmdBindVertexBuffers(command_buffer, binding, 1,
                                                                        &buffer, &offset);
+}
+
+void Gta4NativeGraphicsSystem::BindNativeIndexBuffer(VkCommandBuffer command_buffer, VkBuffer buffer,
+                                                     VkDeviceSize offset, VkIndexType index_type) {
+  const bool changed = native_draw_state_cache_.UpdateIndexBuffer(
+      NativeVulkanHandleIdentity(command_buffer), NativeVulkanHandleIdentity(buffer),
+      uint64_t(offset), uint32_t(index_type));
+  if (!changed && frame_cvars_.dedupe_vertex_bindings) return;
+  auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
+  vulkan_provider->vulkan_device()->functions().vkCmdBindIndexBuffer(command_buffer, buffer, offset,
+                                                                     index_type);
 }
 
 bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_buffer,
@@ -24334,14 +24588,13 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
   const VkBuffer upload_buffer = upload_buffer_.buffer;
   const VkDeviceSize default_vertex_offset = 0;
   profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return BindNativeVertexBuffer(command_buffer, kDefaultVertexBinding, upload_buffer, default_vertex_offset); });
-  std::array<bool, kVertexStreamCount> required_streams{};
-  if (!GetRequiredVertexStreams(*command.pipeline_state, required_streams)) {
+  uint32_t required_stream_mask = 0;
+  if (!GetRequiredVertexStreamMask(*command.pipeline_state, required_stream_mask)) {
     return fail("vertex-input-layout");
   }
-  for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
-    if (!required_streams[stream]) {
-      continue;
-    }
+  for (uint32_t stream_mask = required_stream_mask; stream_mask;
+       stream_mask &= stream_mask - 1) {
+    const uint32_t stream = uint32_t(std::countr_zero(stream_mask));
     const auto& stream_state = command.pipeline_state->vertex_streams[stream];
     const auto& resource = command.vertex_buffers[stream];
     if (!stream_state.stride || !resource || stream_state.offset >= resource->payload.size()) {
@@ -24607,7 +24860,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
     bool vertex_range_invalid = false;
     std::string stream_summary;
     for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
-      if (!required_streams[stream]) {
+      if (!(required_stream_mask & (1u << stream))) {
         continue;
       }
       const auto& stream_state = command.pipeline_state->vertex_streams[stream];
@@ -24855,7 +25108,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
     }
   }
 
-  profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return dfn.vkCmdBindIndexBuffer(command_buffer, host_index_buffer, host_index_offset, bound_index_type); });
+  profile::CpuCall(profile::CpuOp::kDriverBind, [&] { return BindNativeIndexBuffer(command_buffer, host_index_buffer, host_index_offset, bound_index_type); });
   if (IsHoveGantryGeometryCandidate(command)) {
     static std::atomic<uint64_t> hove_recorded_draw_count{0};
     const uint64_t hit = ++hove_recorded_draw_count;
@@ -24914,7 +25167,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
     }
     const int64_t last_vertex = int64_t(max_index) + int64_t(draw.base_vertex);
     for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
-      if (!required_streams[stream]) continue;
+      if (!(required_stream_mask & (1u << stream))) continue;
       const auto& stream_state = command.pipeline_state->vertex_streams[stream];
       const auto& resource = command.vertex_buffers[stream];
       if (!stream_state.stride || !resource) continue;
@@ -24935,7 +25188,7 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
       }
     }
   }
-  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!REXCVAR_GET(gta4_native_debug_gpu_attribution) || REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1) dfn.vkCmdDrawIndexed(command_buffer, host_index_count, 1, host_start_index, draw.base_vertex, 0); });
+  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { if (!frame_cvars_.debug_gpu_attribution || frame_cvars_.debug_gpu_attribution == 1) dfn.vkCmdDrawIndexed(command_buffer, host_index_count, 1, host_start_index, draw.base_vertex, 0); });
   TraceModernShaderDraw(command, target);
   return true;
 }
@@ -25515,7 +25768,7 @@ bool Gta4NativeGraphicsSystem::RecordPackedDepthAlias(
   barriers[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   barriers[1].subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(destination.aspect, 0, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
       0, 0, nullptr, 0, nullptr, uint32_t(barriers.size()), barriers.data()); });
 
@@ -25546,7 +25799,7 @@ bool Gta4NativeGraphicsSystem::RecordPackedDepthAlias(
   constants.flags = destination.source->fetch.swizzle;
   profile::CpuCall(profile::CpuOp::kDriverDynamic, [&] { return dfn.vkCmdPushConstants(command_buffer, resolve_conversion_pipeline_layout_,
       VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), &constants); });
-  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
+  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
   profile::CpuCall(profile::CpuOp::kDriverRendering, [&] { return dfn.vkCmdEndRendering(command_buffer); });
   gpu_labels::End(vulkan_device, command_buffer);
   auto& ready = barriers[1];
@@ -25554,7 +25807,7 @@ bool Gta4NativeGraphicsSystem::RecordPackedDepthAlias(
   ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   ready.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   ready.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
       0, 0, nullptr, 0, nullptr, 1, &ready); });
   source.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -25746,7 +25999,7 @@ bool Gta4NativeGraphicsSystem::RecordResolveConversion(
     barriers[2].subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
   }
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer, source_synchronization.stages | destination_synchronization.stages |
                           mirror_synchronization.stages,
       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
@@ -25867,7 +26120,7 @@ bool Gta4NativeGraphicsSystem::RecordResolveConversion(
   }
   profile::CpuCall(profile::CpuOp::kDriverDynamic, [&] { return dfn.vkCmdPushConstants(command_buffer, resolve_conversion_pipeline_layout_,
                          VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), &constants); });
-  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
+  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
   profile::CpuCall(profile::CpuOp::kDriverRendering, [&] { return dfn.vkCmdEndRendering(command_buffer); });
   gpu_labels::End(vulkan_device, command_buffer);
 
@@ -25889,7 +26142,7 @@ bool Gta4NativeGraphicsSystem::RecordResolveConversion(
     destination_barriers[1].subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
   }
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
       nullptr, hdr_mirror ? 2 : 1, destination_barriers.data()); });
@@ -26305,7 +26558,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthResolveConversion(
       barriers[1].image = destination.resource.image;
       barriers[1].subresourceRange = ui::vulkan::util::InitializeSubresourceRange(
           destination.aspect, destination_level, 1, 0, 1);
-      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
           command_buffer, source_synchronization.stages | destination_synchronization.stages,
           kNativeDepthStencilResolveStages, 0,
           0, nullptr, 0, nullptr, uint32_t(barriers.size()), barriers.data()); });
@@ -26348,7 +26601,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthResolveConversion(
       read_barriers[1].image = destination.resource.image;
       read_barriers[1].subresourceRange = ui::vulkan::util::InitializeSubresourceRange(
           destination.aspect, destination_level, 1, 0, 1);
-      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
           command_buffer,
           kNativeDepthStencilResolveStages,
           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
@@ -26441,7 +26694,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthResolveConversion(
   barriers[1].image = destination.resource.image;
   barriers[1].subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(destination.aspect, destination_level, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer, source_synchronization.stages | destination_synchronization.stages,
       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -26506,7 +26759,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthResolveConversion(
   constants.sample_select = uint32_t(sample_select);
   profile::CpuCall(profile::CpuOp::kDriverDynamic, [&] { return dfn.vkCmdPushConstants(command_buffer, resolve_conversion_pipeline_layout_,
                          VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), &constants); });
-  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
+  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
   profile::CpuCall(profile::CpuOp::kDriverRendering, [&] { return dfn.vkCmdEndRendering(command_buffer); });
   gpu_labels::End(vulkan_device, command_buffer);
 
@@ -26521,7 +26774,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthResolveConversion(
   destination_barrier.image = destination.resource.image;
   destination_barrier.subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(destination.aspect, destination_level, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer,
       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
@@ -26767,7 +27020,7 @@ bool Gta4NativeGraphicsSystem::RecordSurfaceMaterialization(
   barriers[1].image = destination.resource.image;
   barriers[1].subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer, source_synchronization.stages | destination_synchronization.stages,
       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
       nullptr, 0, nullptr, uint32_t(barriers.size()), barriers.data()); });
@@ -26826,7 +27079,7 @@ bool Gta4NativeGraphicsSystem::RecordSurfaceMaterialization(
   }
   profile::CpuCall(profile::CpuOp::kDriverDynamic, [&] { return dfn.vkCmdPushConstants(command_buffer, resolve_conversion_pipeline_layout_,
                          VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), &constants); });
-  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
+  profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
   profile::CpuCall(profile::CpuOp::kDriverRendering, [&] { return dfn.vkCmdEndRendering(command_buffer); });
   gpu_labels::End(vulkan_device, command_buffer);
 
@@ -27100,7 +27353,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
     barriers[1].image = destination->resource.image;
     barriers[1].subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(destination->aspect, 0, 1, 0, 1);
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
         command_buffer, source_synchronization.stages | destination_synchronization.stages,
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -27148,7 +27401,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
       profile::CpuCall(profile::CpuOp::kDriverDynamic, [&] { return dfn.vkCmdPushConstants(command_buffer, resolve_conversion_pipeline_layout_,
                               VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float24), &float24); });
     }
-    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
+    profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
     profile::CpuCall(profile::CpuOp::kDriverRendering, [&] { return dfn.vkCmdEndRendering(command_buffer); });
     gpu_labels::End(vulkan_device, command_buffer);
 
@@ -27248,7 +27501,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
     preserve_buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     preserve_buffer_barrier.buffer = destination->depth_handoff_stencil_scratch_buffer;
     preserve_buffer_barrier.size = destination->depth_handoff_stencil_scratch_size;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer,
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer,
                              destination_synchronization.stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1,
                              &preserve_buffer_barrier, 1, &preserve_image_barrier); });
@@ -27281,7 +27534,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
     preserved_buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     preserved_buffer_barrier.buffer = destination->depth_handoff_stencil_scratch_buffer;
     preserved_buffer_barrier.size = destination->depth_handoff_stencil_scratch_size;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
         command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
             VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -27310,7 +27563,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
     destination_barrier.image = destination->resource.image;
     destination_barrier.subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(destination->aspect, 0, 1, 0, 1);
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
         command_buffer, destination_synchronization.stages,
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0,
         0, nullptr, 0, nullptr, 1, &destination_barrier); });
@@ -27346,7 +27599,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
     stencil_to_resolve.image = destination->resource.image;
     stencil_to_resolve.subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(destination->aspect, 0, 1, 0, 1);
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
         command_buffer,
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0,
@@ -27382,7 +27635,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
   depth_copy_barriers[1].image = destination->resource.image;
   depth_copy_barriers[1].subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(destination->aspect, 0, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer, source_copy_synchronization.stages | destination_copy_synchronization.stages,
       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
       uint32_t(depth_copy_barriers.size()), depth_copy_barriers.data()); });
@@ -27410,7 +27663,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
   source_post_barrier.image = source_texture->resource.image;
   source_post_barrier.subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(source_texture->aspect, 0, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                            &source_post_barrier); });
   source_texture->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -27428,7 +27681,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
     destination_to_restore.image = destination->resource.image;
     destination_to_restore.subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(destination->aspect, 0, 1, 0, 1);
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                              &destination_to_restore); });
     destination->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -27453,7 +27706,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
     destination_restored.image = destination->resource.image;
     destination_restored.subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(destination->aspect, 0, 1, 0, 1);
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
         command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0,
         0, nullptr, 0, nullptr, 1, &destination_restored); });
@@ -27478,7 +27731,7 @@ bool Gta4NativeGraphicsSystem::RecordDepthSurfaceHandoff(VkCommandBuffer command
     destination_post_barrier.image = destination->resource.image;
     destination_post_barrier.subresourceRange =
         ui::vulkan::util::InitializeSubresourceRange(destination->aspect, 0, 1, 0, 1);
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
         command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0,
         0, nullptr, 0, nullptr, 1, &destination_post_barrier); });
@@ -27706,7 +27959,7 @@ bool Gta4NativeGraphicsSystem::RecordResolveClears(VkCommandBuffer command_buffe
       barrier.image = surface->resource.image;
       barrier.subresourceRange =
           ui::vulkan::util::InitializeSubresourceRange(surface->aspect, 0, 1, 0, 1);
-      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, surface_synchronization.stages,
+      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, surface_synchronization.stages,
                                depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                      : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -28613,7 +28866,7 @@ bool Gta4NativeGraphicsSystem::RecordResolve(VkCommandBuffer command_buffer,
   destination_barrier.image = destination->resource.image;
   destination_barrier.subresourceRange = ui::vulkan::util::InitializeSubresourceRange(
       destination->aspect, resolve.destination_level, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer,
                            source_synchronization.stages | destination_synchronization.stages,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
                            uint32_t(barriers.size()), barriers.data()); });
@@ -28644,7 +28897,7 @@ bool Gta4NativeGraphicsSystem::RecordResolve(VkCommandBuffer command_buffer,
         copy.dstOffset = {destination_x, destination_y, 0};
         copy.extent = {source_copy_width, source_copy_height, 1};
       }
-      profile::CpuCall(profile::CpuOp::kDriverCopy, [&] { return gpu_labels::Transfer(vulkan_device, command_buffer, "GTA4/RecordResolve/vkCmdCopyImage", [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdCopyImage)(command_buffer, content_source->resource.image,
+      profile::CpuCall(profile::CpuOp::kDriverCopy, [&] { return gpu_labels::Transfer(vulkan_device, command_buffer, "GTA4/RecordResolve/vkCmdCopyImage", [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdCopyImage)(command_buffer, content_source->resource.image,
                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination->resource.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copy_count, copies.data()); }); });
       break;
@@ -28659,7 +28912,7 @@ bool Gta4NativeGraphicsSystem::RecordResolve(VkCommandBuffer command_buffer,
       blit.dstOffsets[0] = {destination_x, destination_y, 0};
       blit.dstOffsets[1] = {destination_x + int32_t(destination_copy_width),
                             destination_y + int32_t(destination_copy_height), 1};
-      profile::CpuCall(profile::CpuOp::kDriverCopy, [&] { return gpu_labels::Transfer(vulkan_device, command_buffer, "GTA4/RecordResolve/vkCmdBlitImage", [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdBlitImage)(command_buffer, content_source->resource.image,
+      profile::CpuCall(profile::CpuOp::kDriverCopy, [&] { return gpu_labels::Transfer(vulkan_device, command_buffer, "GTA4/RecordResolve/vkCmdBlitImage", [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdBlitImage)(command_buffer, content_source->resource.image,
                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination->resource.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST); }); });
       break;
@@ -28671,7 +28924,7 @@ bool Gta4NativeGraphicsSystem::RecordResolve(VkCommandBuffer command_buffer,
       image_resolve.dstSubresource = destination_layers;
       image_resolve.dstOffset = {destination_x, destination_y, 0};
       image_resolve.extent = {source_copy_width, source_copy_height, 1};
-      profile::CpuCall(profile::CpuOp::kDriverCopy, [&] { return gpu_labels::Transfer(vulkan_device, command_buffer, "GTA4/RecordResolve/vkCmdResolveImage", [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdResolveImage)(command_buffer, content_source->resource.image,
+      profile::CpuCall(profile::CpuOp::kDriverCopy, [&] { return gpu_labels::Transfer(vulkan_device, command_buffer, "GTA4/RecordResolve/vkCmdResolveImage", [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdResolveImage)(command_buffer, content_source->resource.image,
                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination->resource.image,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &image_resolve); }); });
       break;
@@ -28685,7 +28938,7 @@ bool Gta4NativeGraphicsSystem::RecordResolve(VkCommandBuffer command_buffer,
   destination_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   destination_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
   destination_barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
       nullptr, 1, &destination_barrier); });
@@ -28849,7 +29102,7 @@ bool Gta4NativeGraphicsSystem::RecordPresent(
       source_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       source_barrier.image = shader_source_image;
       source_barrier.subresourceRange = ui::vulkan::util::InitializeSubresourceRange();
-      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, source_synchronization.stages,
+      profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, source_synchronization.stages,
                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                &source_barrier); });
 
@@ -28965,7 +29218,7 @@ bool Gta4NativeGraphicsSystem::RecordPresent(
       }
       profile::CpuCall(profile::CpuOp::kDriverDynamic, [&] { return dfn.vkCmdPushConstants(command_buffer, resolve_conversion_pipeline_layout_,
                              VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), &constants); });
-      profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (++g_resolve_sites[__LINE__], dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
+      profile::CpuCall(profile::CpuOp::kDriverDraw, [&] { return (RecordResolveSite(__LINE__), dfn.vkCmdDraw)(command_buffer, 3, 1, 0, 0); });
       profile::CpuCall(profile::CpuOp::kDriverRendering, [&] { return dfn.vkCmdEndRendering(command_buffer); });
       gpu_labels::End(vulkan_device, command_buffer);
       FireImage(command_buffer, "present-output", nullptr, nullptr, nullptr,
@@ -29034,7 +29287,7 @@ bool Gta4NativeGraphicsSystem::RecordPresent(
   destination_barrier.image = presenter_image;
   destination_barrier.subresourceRange =
       ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer,
                            source_synchronization.stages | destination_synchronization.stages,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
                            uint32_t(barriers.size()), barriers.data()); });
@@ -29054,7 +29307,7 @@ bool Gta4NativeGraphicsSystem::RecordPresent(
   source_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   source_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   source_barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(
       command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
       nullptr, 1, &source_barrier); });
@@ -29216,7 +29469,7 @@ bool Gta4NativeGraphicsSystem::ReadbackTextureToGuest(const TextureLockCommand& 
   image_barrier.image = image.resource.image;
   image_barrier.subresourceRange = ui::vulkan::util::InitializeSubresourceRange(
       VK_IMAGE_ASPECT_COLOR_BIT, command.level, 1, 0, 1);
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(readback_command_buffer, previous_synchronization.stages,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(readback_command_buffer, previous_synchronization.stages,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                            &image_barrier); });
 
@@ -29240,7 +29493,7 @@ bool Gta4NativeGraphicsSystem::ReadbackTextureToGuest(const TextureLockCommand& 
   image_barrier.dstAccessMask = previous_synchronization.access;
   image_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   image_barrier.newLayout = previous_layout;
-  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(readback_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+  profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(readback_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_HOST_BIT | previous_synchronization.stages, 0, 0,
                            nullptr, 1, &buffer_barrier, 1, &image_barrier); });
 
@@ -29608,6 +29861,22 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   tv_frame_trace_.reset();
   phone_record_event_ = 0;
   native_draw_state_cache_.Reset(); ubo_bound_layout_ = VK_NULL_HANDLE;
+  frame_cvars_.debug_gpu_attribution = REXCVAR_GET(gta4_native_debug_gpu_attribution);
+  frame_cvars_.trace_native_command_limit =
+      std::max(1u, REXCVAR_GET(gta4_trace_native_command_limit));
+  frame_cvars_.depth_bias_constant_scale = REXCVAR_GET(gta4_native_depth_bias_constant_scale);
+  frame_cvars_.depth_bias_slope_scale = REXCVAR_GET(gta4_native_depth_bias_slope_scale);
+  frame_cvars_.dedupe_vertex_bindings = REXCVAR_GET(gta4_native_dedupe_vertex_bindings);
+  frame_cvars_.partial_constant_upload = REXCVAR_GET(gta4_native_partial_constant_upload);
+  frame_cvars_.validate_hot_caches = REXCVAR_GET(gta4_validate_native_hot_caches);
+  frame_cvars_.worker_constant_ring_validate =
+      REXCVAR_GET(gta4_native_worker_constant_ring_validate);
+  frame_cvars_.keep_draw_state = REXCVAR_GET(gta4_native_keep_draw_state);
+  frame_cvars_.skip_invisible_draws = REXCVAR_GET(gta4_native_skip_invisible_draws);
+  frame_cvars_.disable_dof = REXCVAR_GET(gta4_disable_dof);
+  frame_cvars_.trace_vector_fonts = ShouldTraceVectorFonts();
+  frame_cvars_.native_renderer_event_trace = NativeRendererEventTraceEnabled();
+  g_perf_telemetry_enabled.store(REXCVAR_GET(gta4_native_perf_telemetry), std::memory_order_relaxed);
   presenter_transfer_written = false;
   presenter_written = false;
   (void)environmental_data;
@@ -29762,7 +30031,10 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   const bool breadcrumbs = REXCVAR_GET(gta4_native_gpu_breadcrumbs);
   size_t breadcrumb_command = 0, breadcrumb_scope_begin = 0;
   const auto end_rendering = [&](int site = 0) {
-    if (site > 0 && site < int(g_rendering_end_sites.size())) ++g_rendering_end_sites[site];
+    if (site > 0 && site < int(g_rendering_end_sites.size()) &&
+        REXCVAR_GET(gta4_native_perf_telemetry)) {
+      ++g_rendering_end_sites[site];
+    }
     profile::CpuCall(profile::CpuOp::kDriverRendering, [&] { return dfn.vkCmdEndRendering(command_buffer); });
     if (breadcrumbs) {
       // Label: the scope that just ended is complete once this marker lands;
@@ -31286,6 +31558,45 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     if (const auto* state = ahead.pipeline_state.get()) __builtin_prefetch(state);
     if (const auto* state = ahead.shader_state.get()) __builtin_prefetch(state);
   };
+  const bool flight_recording_enabled = gpu_flight::IsEnabled();
+  const uint64_t current_submission_id =
+      submission_tracker_ ? submission_tracker_->GetCurrentSubmission() : 0;
+  const bool phone_lineage_enabled = PhoneTraceConfig().lineage;
+  const bool tv_readbacks_enabled = TvTraceConfig().readbacks;
+  const std::string ps9_stencil_probe = REXCVAR_GET(gta4_native_light_ps9_stencil_probe);
+  const bool ps9_probe_not_original = ps9_stencil_probe != "original";
+  const bool legacy_ps9_bypass = REXCVAR_GET(gta4_native_light_ps9_stencil_bypass);
+  const std::string stencil_face_probe = REXCVAR_GET(gta4_native_light_stencil_face_probe);
+  const bool stencil_face_probe_active = stencil_face_probe != "original";
+  static std::string parsed_skip_ps_setting;
+  static std::vector<std::pair<uint64_t, uint64_t>> skipped_pixel_shaders;  // value, mask
+  {
+    const std::string& setting = REXCVAR_GET(gta4_native_skip_pixel_shaders);
+    if (setting != parsed_skip_ps_setting) {
+      parsed_skip_ps_setting = setting;
+      skipped_pixel_shaders.clear();
+      for (size_t begin = 0; begin < setting.size();) {
+        size_t end = setting.find(',', begin);
+        if (end == std::string::npos) end = setting.size();
+        const std::string_view prefix(setting.data() + begin, end - begin);
+        uint64_t value = 0;
+        bool valid = !prefix.empty() && prefix.size() <= 16;
+        for (char c : prefix) {
+          const int digit = c >= '0' && c <= '9' ? c - '0'
+                          : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                          : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+          if (digit < 0) { valid = false; break; }
+          value = value << 4 | uint64_t(digit);
+        }
+        if (valid) {
+          const uint32_t shift = uint32_t(64 - 4 * prefix.size());
+          const uint64_t mask = shift == 64 ? 0 : ~uint64_t(0) << shift;
+          skipped_pixel_shaders.emplace_back(shift == 64 ? 0 : value << shift, mask);
+        }
+        begin = end + 1;
+      }
+    }
+  }
   for (size_t command_index = 0; command_index < current_frame_.size(); ++command_index) {
     breadcrumb_command = command_index;
     if (prefetch_commands) {
@@ -31374,7 +31685,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     const profile::CpuScope detail_command_scope(profile::CpuOp::kRecordCommand);
     phone_frame_trace_ = queued_command.phone_trace;
     phone_record_event_ = phone_frame_trace_ ? phone_frame_trace_->event : 0;
-    phone_lineage_draw_active_ = PhoneTraceConfig().lineage && phone_probe_commands.contains(command_index);
+    phone_lineage_draw_active_ = phone_lineage_enabled && phone_probe_commands.contains(command_index);
     if (queued_command.type == CommandType::kReleaseResource) {
       if (rendering) {
         end_rendering(__LINE__);
@@ -31385,7 +31696,8 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       QueueSurfaceImageRelease(release.resource);
       continue;
     }
-    if ((queued_command.type == CommandType::kDrawPrimitive ||
+    if (frame_cvars_.validate_hot_caches &&
+        (queued_command.type == CommandType::kDrawPrimitive ||
          queued_command.type == CommandType::kDrawPrimitiveUp ||
          queued_command.type == CommandType::kDrawIndexedPrimitive ||
          queued_command.type == CommandType::kClear) &&
@@ -31400,65 +31712,64 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
           HashFixedFunctionState(queued_command.fixed_function_state));
       return false;
     }
-    std::optional<NativeCommand> light_stencil_bypass_command;
-    std::optional<NativeCommand> light_stencil_face_probe_command;
+    std::unique_ptr<NativeCommand> light_stencil_bypass_command;
+    std::unique_ptr<NativeCommand> light_stencil_face_probe_command;
     const NativeCommand* command_pointer = &queued_command;
-    constexpr uint64_t kDeferredLightingPs9Hash = 0x23C88DA6F953E36Bull;
-    constexpr uint32_t kFillerVolumePointTechnique = 11;
-    const std::string ps9_stencil_probe = REXCVAR_GET(gta4_native_light_ps9_stencil_probe);
-    const bool ps9_accumulation_draw =
-        queued_command.light_trace_technique == kFillerVolumePointTechnique &&
-        queued_command.light_trace_mode == 0 && queued_command.pipeline_state &&
-        queued_command.pipeline_state->vertex_shader_resource &&
-        queued_command.pipeline_state->pixel_shader_resource &&
-        queued_command.pipeline_state->pixel_shader_resource->hash == kDeferredLightingPs9Hash;
-    uint64_t ps9_probe_instance = 0;
-    if (ps9_accumulation_draw && queued_command.shader_state &&
-        queued_command.shader_state->vertex_constants) {
-      const std::shared_ptr<const std::vector<uint8_t>> vertex_constants =
-          profile::CpuCall(profile::CpuOp::kConstantMaterialize, [&] { return AuthoritativeConstantState::Materialize(queued_command.shader_state->vertex_constants); });
-      const std::optional<uint32_t> constant_base = DeferredLocalLightConstantBase(
-          queued_command.pipeline_state->vertex_shader_resource->filename);
-      if (vertex_constants && constant_base) {
-        ps9_probe_instance = StableDeferredLocalLightInstanceId(*vertex_constants, *constant_base);
+    if (legacy_ps9_bypass || ps9_probe_not_original) {
+      constexpr uint64_t kDeferredLightingPs9Hash = 0x23C88DA6F953E36Bull;
+      constexpr uint32_t kFillerVolumePointTechnique = 11;
+      const bool ps9_accumulation_draw =
+          queued_command.light_trace_technique == kFillerVolumePointTechnique &&
+          queued_command.light_trace_mode == 0 && queued_command.pipeline_state &&
+          queued_command.pipeline_state->vertex_shader_resource &&
+          queued_command.pipeline_state->pixel_shader_resource &&
+          queued_command.pipeline_state->pixel_shader_resource->hash == kDeferredLightingPs9Hash;
+      uint64_t ps9_probe_instance = 0;
+      if (ps9_accumulation_draw && queued_command.shader_state &&
+          queued_command.shader_state->vertex_constants) {
+        const std::shared_ptr<const std::vector<uint8_t>> vertex_constants =
+            profile::CpuCall(profile::CpuOp::kConstantMaterialize, [&] { return AuthoritativeConstantState::Materialize(queued_command.shader_state->vertex_constants); });
+        const std::optional<uint32_t> constant_base = DeferredLocalLightConstantBase(
+            queued_command.pipeline_state->vertex_shader_resource->filename);
+        if (vertex_constants && constant_base) {
+          ps9_probe_instance = StableDeferredLocalLightInstanceId(*vertex_constants, *constant_base);
+        }
+      }
+      const bool targeted_ps9_probe =
+          ps9_probe_instance == kApartmentBulbX890Instance && ps9_probe_not_original;
+      if (ps9_accumulation_draw && (legacy_ps9_bypass || targeted_ps9_probe)) {
+        light_stencil_bypass_command = std::make_unique<NativeCommand>(queued_command);
+        NativeFixedFunctionState& fixed = light_stencil_bypass_command->fixed_function_state;
+        if (legacy_ps9_bypass || ps9_stencil_probe == "always") {
+          fixed.stencil_enable = 0;
+        } else if (ps9_stencil_probe == "equal-baseline") {
+          fixed.stencil_enable = 1;
+          fixed.two_sided_stencil = 0;
+          fixed.stencil_function = 2;
+          fixed.stencil_reference = 0xFF;
+          fixed.stencil_mask = 0xFF;
+        }
+        command_pointer = light_stencil_bypass_command.get();
+
+        static std::atomic<uint64_t> probe_count{0};
+        const uint64_t probe = probe_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (probe <= 32 || !(probe % 4096)) {
+          REXLOG_INFO(
+              "gta4-native-light-stencil: ps9-probe={} frame={} cmd={} context={:08X} "
+              "instance={:016X} probe={} technique={} mode={} ps={:016X} probe-mode={} "
+              "stencil={} function={} reference={:02X}",
+              probe, submitted_frame, command_index, queued_command.light_trace_id,
+              ps9_probe_instance, ArtificialLightProbeName(ps9_probe_instance),
+              queued_command.light_trace_technique, queued_command.light_trace_mode,
+              kDeferredLightingPs9Hash, legacy_ps9_bypass ? "legacy-bypass" : ps9_stencil_probe,
+              fixed.stencil_enable, fixed.stencil_function, fixed.stencil_reference);
+        }
       }
     }
-    const bool legacy_ps9_bypass = REXCVAR_GET(gta4_native_light_ps9_stencil_bypass);
-    const bool targeted_ps9_probe =
-        ps9_probe_instance == kApartmentBulbX890Instance && ps9_stencil_probe != "original";
-    if (ps9_accumulation_draw && (legacy_ps9_bypass || targeted_ps9_probe)) {
-      light_stencil_bypass_command.emplace(queued_command);
-      NativeFixedFunctionState& fixed = light_stencil_bypass_command->fixed_function_state;
-      if (legacy_ps9_bypass || ps9_stencil_probe == "always") {
-        fixed.stencil_enable = 0;
-      } else if (ps9_stencil_probe == "equal-baseline") {
-        fixed.stencil_enable = 1;
-        fixed.two_sided_stencil = 0;
-        fixed.stencil_function = 2;
-        fixed.stencil_reference = 0xFF;
-        fixed.stencil_mask = 0xFF;
-      }
-      command_pointer = &*light_stencil_bypass_command;
 
-      static std::atomic<uint64_t> probe_count{0};
-      const uint64_t probe = probe_count.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (probe <= 32 || !(probe % 4096)) {
-        REXLOG_INFO(
-            "gta4-native-light-stencil: ps9-probe={} frame={} cmd={} context={:08X} "
-            "instance={:016X} probe={} technique={} mode={} ps={:016X} probe-mode={} "
-            "stencil={} function={} reference={:02X}",
-            probe, submitted_frame, command_index, queued_command.light_trace_id,
-            ps9_probe_instance, ArtificialLightProbeName(ps9_probe_instance),
-            queued_command.light_trace_technique, queued_command.light_trace_mode,
-            kDeferredLightingPs9Hash, legacy_ps9_bypass ? "legacy-bypass" : ps9_stencil_probe,
-            fixed.stencil_enable, fixed.stencil_function, fixed.stencil_reference);
-      }
-    }
-
-    const std::string stencil_face_probe = REXCVAR_GET(gta4_native_light_stencil_face_probe);
     constexpr uint64_t kDeferredLightingVs1Hash = 0xA97B1F043F720396ull;
     uint64_t stencil_face_probe_instance = 0;
-    if (stencil_face_probe != "original" && queued_command.pipeline_state &&
+    if (stencil_face_probe_active && queued_command.pipeline_state &&
         queued_command.pipeline_state->vertex_shader_resource &&
         queued_command.pipeline_state->vertex_shader_resource->hash == kDeferredLightingVs1Hash &&
         !queued_command.pipeline_state->pixel_shader_resource && queued_command.shader_state &&
@@ -31478,7 +31789,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       }
     }
     if (stencil_face_probe_instance) {
-      light_stencil_face_probe_command.emplace(queued_command);
+      light_stencil_face_probe_command = std::make_unique<NativeCommand>(queued_command);
       NativeFixedFunctionState& fixed = light_stencil_face_probe_command->fixed_function_state;
       const uint32_t original_front_depth_fail = fixed.stencil_depth_fail;
       const uint32_t original_back_depth_fail = fixed.ccw_stencil_depth_fail;
@@ -31530,7 +31841,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       } else if (stencil_face_probe == "lequal-both") {
         fixed.depth_function = 3;
       }
-      command_pointer = &*light_stencil_face_probe_command;
+      command_pointer = light_stencil_face_probe_command.get();
       REXLOG_INFO(
           "gta4-native-light-stencil: point=face-probe-command frame={} cmd={} bulb={} "
           "instance={:08X} mode={} depth-func={} cull={} "
@@ -31548,7 +31859,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     // Clears (vkCmdClearAttachments keeps the bound state) and phase markers
     // bind nothing; every other command may bind its own pipelines.
     const bool keeps_draw_state =
-        REXCVAR_GET(gta4_native_keep_draw_state) &&
+        frame_cvars_.keep_draw_state &&
         (command.type == CommandType::kClear || command.type == CommandType::kRenderPhaseMarker);
     if (!descriptor_draw && !keeps_draw_state) {
       native_draw_state_cache_.Reset(); ubo_bound_layout_ = VK_NULL_HANDLE;
@@ -31578,9 +31889,11 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     }
     diagnostic_submitted_frame_ = submitted_frame;
     diagnostic_command_index_ = command_index;
-    gpu_flight::Record("native.command", NativeVulkanHandleIdentity(command_buffer),
-                       submission_tracker_ ? submission_tracker_->GetCurrentSubmission() : 0,
-                       submitted_frame, command_index, uint64_t(command.type));
+    if (flight_recording_enabled) {
+      gpu_flight::Record("native.command", NativeVulkanHandleIdentity(command_buffer),
+                         current_submission_id, submitted_frame, command_index,
+                         uint64_t(command.type));
+    }
     diagnostic_render_phase_ = command.render_phase;
     diagnostic_render_phase_object_ = command.render_phase_object;
     fire_event_active_ = fire_frame_ && (command.fire_trace || command.type == CommandType::kResolve ||
@@ -31603,11 +31916,10 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       tv_lifecycle_trace_ = command.tv_trace;
       tv_lifecycle_command_sequence_ = command.diagnostic_submit_sequence;
     }
-    const bool tv_probe_selected = bool(tv_frame_trace_) && TvTraceConfig().readbacks;
+    const bool tv_probe_selected = bool(tv_frame_trace_) && tv_readbacks_enabled;
     if (tv_frame_trace_) TraceTvNativeCommand(command);
     if (trace_stages) {
-      const uint32_t command_trace_limit =
-          std::max(1u, REXCVAR_GET(gta4_trace_native_command_limit));
+      const uint32_t command_trace_limit = frame_cvars_.trace_native_command_limit;
       const bool causally_significant_command = command.type == CommandType::kResolve ||
                                                 command.type == CommandType::kClear ||
                                                 command.type == CommandType::kRenderPhaseMarker ||
@@ -31641,10 +31953,10 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
         diagnostic_primitive_type = draw.primitive_type;
       }
     }
-    if (ShouldTraceVectorFonts()) {
+    if (frame_cvars_.trace_vector_fonts) {
       LogVectorFontDraw(command, submitted_frame, command_index);
     }
-    if (NativeRendererEventTraceEnabled()) {
+    if (frame_cvars_.native_renderer_event_trace) {
     TraceNativeRendererEvent(
         "command-begin",
         fmt::format("type={} phase={} object={:08X} state-version={}",
@@ -33068,12 +33380,12 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
           VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
           memory.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
           memory.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-          (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+          (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &memory, 0, nullptr, 0, nullptr);
           dfn.vkCmdFillBuffer(command_buffer, buffer.buffer, 0, bytes, 0);
           memory.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
           memory.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-          (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &memory, 0, nullptr, 0, nullptr);
           fusion_cloud_buffer_index_ = index;
           fusion_cloud_extent_ = {target.width, target.height};
@@ -33196,7 +33508,9 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
           SplitPostFxParameters parameters{};
           parameters.dof_projection = load_vector(kDofProjectionSnapshotOffset);
           parameters.dof_distance = load_vector(kDofDistanceSnapshotOffset);
-          parameters.dof_blur = load_vector(kDofBlurSnapshotOffset);
+          parameters.dof_blur = frame_cvars_.disable_dof
+                                    ? std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}
+                                    : load_vector(kDofBlurSnapshotOffset);
           parameters.depth_source = PostFxDepthSource::kCurrentCompositeTexture;
           dof_trace.parameters = parameters;
           const NativeGpuTimingSink timing_sink{
@@ -33250,7 +33564,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
             VkMemoryBarrier cloud_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             cloud_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             cloud_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &cloud_barrier, 0, nullptr, 0, nullptr);
             if (postfx_resource_pool_.RequiresSunShaftRecreation(composite_input->format,
                                                                  composite_extent) &&
@@ -33602,37 +33916,9 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       continue;
     }
     if (draw_command && command.pipeline_state && command.pipeline_state->pixel_shader_resource) {
-      // Prefixes are parsed once per distinct setting, not per draw.
-      static std::string parsed_setting;
-      static std::vector<std::pair<uint64_t, uint64_t>> skipped_pixel_shaders;  // value, mask
-      const std::string& setting = REXCVAR_GET(gta4_native_skip_pixel_shaders);
-      if (setting != parsed_setting) {
-        parsed_setting = setting;
-        skipped_pixel_shaders.clear();
-        for (size_t begin = 0; begin < setting.size();) {
-          size_t end = setting.find(',', begin);
-          if (end == std::string::npos) end = setting.size();
-          const std::string_view prefix(setting.data() + begin, end - begin);
-          uint64_t value = 0;
-          bool valid = !prefix.empty() && prefix.size() <= 16;
-          for (char c : prefix) {
-            const int digit = c >= '0' && c <= '9' ? c - '0'
-                            : c >= 'A' && c <= 'F' ? c - 'A' + 10
-                            : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-            if (digit < 0) { valid = false; break; }
-            value = value << 4 | uint64_t(digit);
-          }
-          if (valid) {
-            const uint32_t shift = uint32_t(64 - 4 * prefix.size());
-            const uint64_t mask = shift == 64 ? 0 : ~uint64_t(0) << shift;
-            skipped_pixel_shaders.emplace_back(shift == 64 ? 0 : value << shift, mask);
-          }
-          begin = end + 1;
-        }
-      }
       const uint64_t pixel_hash = command.pipeline_state->pixel_shader_resource->hash;
       bool skip = false;
-      if (REXCVAR_GET(gta4_native_skip_invisible_draws)) {
+      if (frame_cvars_.skip_invisible_draws) {
         const NativeFixedFunctionState& f = command.fixed_function_state;
         const bool depth_writes = f.depth_enable && f.depth_write_enable;
         const bool stencil_writes =
@@ -33654,7 +33940,9 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
           skip = true;
         }
       }
-      for (const auto& [value, mask] : skipped_pixel_shaders) skip |= (pixel_hash & mask) == value;
+      if (!skip && !skipped_pixel_shaders.empty()) {
+        for (const auto& [value, mask] : skipped_pixel_shaders) skip |= (pixel_hash & mask) == value;
+      }
       if (skip) continue;
     }
     const bool artificial_light_trace_requested =
@@ -34785,22 +35073,24 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     }
     if (!rendering || !targets_equal(active_target, target)) {
       if (rendering) {
-        // TEMP: classify why consecutive draws split the rendering scope.
-        uint32_t why = 0;
-        why |= active_target.color_views != target.color_views ? 1u : 0u;
-        why |= active_target.depth_view != target.depth_view ? 2u : 0u;
-        why |= (active_target.color_formats != target.color_formats ||
-                active_target.depth_format != target.depth_format) ? 4u : 0u;
-        why |= active_target.samples != target.samples ? 8u : 0u;
-        why |= (active_target.width != target.width || active_target.height != target.height) ? 16u : 0u;
-        why |= active_target.color_attachment_mask != target.color_attachment_mask ? 32u : 0u;
-        why |= active_target.depth_stencil_attachment_active != target.depth_stencil_attachment_active ? 64u : 0u;
-        why |= active_target.uses_presenter != target.uses_presenter ? 128u : 0u;
-        why |= IsLocalStencilSetup(command.lighting) ? 256u : 0u;
-        why |= diagnostic_pixel_shader ? 512u : 0u;
-        why |= (!target.color_attachment_mask && active_target.color_attachment_mask) ? 1024u : 0u;
-        why |= (target.color_attachment_mask && !active_target.color_attachment_mask) ? 2048u : 0u;
-        ++g_rendering_split_reasons[why & 4095u];
+        if (REXCVAR_GET(gta4_native_perf_telemetry)) {
+          // TEMP: classify why consecutive draws split the rendering scope.
+          uint32_t why = 0;
+          why |= active_target.color_views != target.color_views ? 1u : 0u;
+          why |= active_target.depth_view != target.depth_view ? 2u : 0u;
+          why |= (active_target.color_formats != target.color_formats ||
+                  active_target.depth_format != target.depth_format) ? 4u : 0u;
+          why |= active_target.samples != target.samples ? 8u : 0u;
+          why |= (active_target.width != target.width || active_target.height != target.height) ? 16u : 0u;
+          why |= active_target.color_attachment_mask != target.color_attachment_mask ? 32u : 0u;
+          why |= active_target.depth_stencil_attachment_active != target.depth_stencil_attachment_active ? 64u : 0u;
+          why |= active_target.uses_presenter != target.uses_presenter ? 128u : 0u;
+          why |= IsLocalStencilSetup(command.lighting) ? 256u : 0u;
+          why |= diagnostic_pixel_shader ? 512u : 0u;
+          why |= (!target.color_attachment_mask && active_target.color_attachment_mask) ? 1024u : 0u;
+          why |= (target.color_attachment_mask && !active_target.color_attachment_mask) ? 2048u : 0u;
+          ++g_rendering_split_reasons[why & 4095u];
+        }
         end_rendering(__LINE__);
       }
       bool content_ready = true;
@@ -36816,7 +37106,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
     barrier.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
     barrier.buffer=tv_content_probe_buffer_.buffer;barrier.size=VK_WHOLE_SIZE;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr); });
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr); });
   }
   phone_frame_trace_ = phone_batch_trace;
   phone_record_event_ = 0;
@@ -36830,7 +37120,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.buffer = phone_content_probe_buffer_.buffer;
     barrier.size = VK_WHOLE_SIZE;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr); });
   }
   if (water_hud_probe_recorded) {
@@ -36842,7 +37132,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     buffer_barrier.buffer = content_probe_buffer_.buffer;
     buffer_barrier.size = VK_WHOLE_SIZE;
-    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &buffer_barrier, 0,
                              nullptr); });
     REXLOG_WARN(
@@ -37750,7 +38040,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         release_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         release_barrier.image = vulkan_context.image();
         release_barrier.subresourceRange = ui::vulkan::util::InitializeSubresourceRange();
-        profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (++g_barrier_sites[__LINE__], dfn.vkCmdPipelineBarrier)(command_buffer_,
+        profile::CpuCall(profile::CpuOp::kDriverBarrier, [&] { return (RecordBarrierSite(__LINE__), dfn.vkCmdPipelineBarrier)(command_buffer_,
                                  presenter_transfer_written
                                      ? VK_PIPELINE_STAGE_TRANSFER_BIT
                                      : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -38456,5 +38746,274 @@ void Gta4NativeGraphicsSystem::Shutdown() {
   app_context_ = nullptr;
   memory_ = nullptr;
 }
+
+#if REX_PLATFORM_ANDROID
+namespace {
+
+std::optional<ShaderStage> DetectSpirvEntryStage(const std::vector<uint8_t>& cache_data,
+                                                 const ShaderCacheEntry& entry) {
+  const bool has_vs = std::strstr(entry.filename, "_vs") != nullptr;
+  const bool has_ps = std::strstr(entry.filename, "_ps") != nullptr;
+  if (has_vs && !has_ps) return ShaderStage::kVertex;
+  if (has_ps && !has_vs) return ShaderStage::kPixel;
+  if (!entry.spirvSize || entry.spirvOffset > cache_data.size() ||
+      entry.spirvSize > cache_data.size() - entry.spirvOffset) {
+    return std::nullopt;
+  }
+  const uint8_t* smolv_data = cache_data.data() + entry.spirvOffset;
+  const size_t decoded_size = smolv::GetDecodedBufferSize(smolv_data, entry.spirvSize);
+  if (!decoded_size || decoded_size % sizeof(uint32_t)) return std::nullopt;
+  std::vector<uint32_t> decoded(decoded_size / sizeof(uint32_t));
+  if (!smolv::Decode(smolv_data, entry.spirvSize, decoded.data(), decoded_size) ||
+      decoded.size() < 5 || decoded[0] != 0x07230203u) {
+    return std::nullopt;
+  }
+  for (size_t i = 5; i < decoded.size();) {
+    const uint32_t wc = decoded[i] >> 16;
+    const uint16_t op = uint16_t(decoded[i] & 0xFFFFu);
+    if (!wc || i + wc > decoded.size()) break;
+    if (op == 15 /* OpEntryPoint */ && wc >= 3) {
+      if (decoded[i + 1] == 0 /* Vertex */) return ShaderStage::kVertex;
+      if (decoded[i + 1] == 4 /* Fragment */) return ShaderStage::kPixel;
+    }
+    i += wc;
+  }
+  return ShaderStage::kPixel;
+}
+
+}  // namespace
+
+Gta4NativeGraphicsSystem::OfflinePrecompileReport Gta4NativeGraphicsSystem::RunOfflinePrecompile(
+    const std::filesystem::path& cache_root, const std::filesystem::path& resources_dir,
+    bool include_temporal, bool clear_old_driver_caches,
+    OfflinePrecompileProgress& progress) {
+  OfflinePrecompileReport report{};
+  const auto started = std::chrono::steady_clock::now();
+  const auto elapsed_ms = [&] {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count());
+  };
+
+  progress.phase.store(1, std::memory_order_release);
+  progress.done.store(0, std::memory_order_relaxed);
+  progress.total.store(1, std::memory_order_relaxed);
+
+  auto gs = std::make_unique<Gta4NativeGraphicsSystem>();
+  gs->provider_ = ui::vulkan::VulkanProvider::Create(false, false, true, true);
+  auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(gs->provider_.get());
+  const ui::vulkan::VulkanDevice* vulkan_device =
+      vulkan_provider ? vulkan_provider->vulkan_device() : nullptr;
+  if (!vulkan_device || !vulkan_device->properties().dynamicRendering) {
+    report.error = "Vulkan 1.2 dynamic rendering device unavailable";
+    report.elapsed_ms = elapsed_ms();
+    return report;
+  }
+
+  VkPhysicalDeviceProperties props{};
+  vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(
+      vulkan_device->physical_device(), &props);
+  report.driver_id = fmt::format("{} (api {}.{}.{} drv {:08X})", props.deviceName,
+                                 VK_VERSION_MAJOR(props.apiVersion),
+                                 VK_VERSION_MINOR(props.apiVersion),
+                                 VK_VERSION_PATCH(props.apiVersion), props.driverVersion);
+
+  gs->native_pipeline_cache_root_ = cache_root / "gta4-native";
+  gs->native_pipeline_cache_title_id_ = kTitleId;
+
+  // Determine active cache file path first so optional cleanup spares it + all .recipes files.
+  NativePipelineCacheIdentity identity{};
+  identity.title_id = kTitleId;
+  identity.vendor_id = props.vendorID;
+  identity.device_id = props.deviceID;
+  identity.driver_version = props.driverVersion;
+  identity.api_version = props.apiVersion;
+  std::copy_n(props.pipelineCacheUUID, identity.uuid.size(), identity.uuid.begin());
+  const auto active_cache_path = GetNativePipelineCachePath(gs->native_pipeline_cache_root_, identity);
+
+  if (clear_old_driver_caches) {
+    std::error_code ec;
+    const auto cache_dir = active_cache_path.parent_path();
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+      if (ec) break;
+      const auto fname = entry.path().filename().string();
+      if (entry.path() != active_cache_path && fname.starts_with("pipelines-v1-") &&
+          fname.ends_with(".bin")) {
+        std::error_code rm_ec;
+        std::filesystem::remove(entry.path(), rm_ec);
+      }
+    }
+  }
+
+  if (!gs->InitializeNativePipelineCache()) {
+    report.error = "Failed to initialize Vulkan pipeline cache";
+    gs->Shutdown();
+    report.elapsed_ms = elapsed_ms();
+    return report;
+  }
+  if (!gs->InitializeShaderCache()) {
+    report.error = "Failed to decompress bundled SPIR-V shader cache";
+    gs->DestroyNativeRendererObjects();
+    gs->Shutdown();
+    report.elapsed_ms = elapsed_ms();
+    return report;
+  }
+
+  if (!gs->CreateNativeUploadBuffer(kNativeUploadBufferSize, gs->upload_buffer_) ||
+      !gs->CreateNativeUploadBuffer(kNativeUploadBufferSize, gs->secondary_upload_buffer_) ||
+      !gs->CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 1, 0, gs->null_texture_2d_) ||
+      !gs->CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 0,
+                           gs->null_texture_2d_array_) ||
+      !gs->CreateNullImage(VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D, 1, 0, gs->null_texture_3d_) ||
+      !gs->CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE, 6,
+                           VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, gs->null_texture_cube_)) {
+    report.error = "Failed to initialize Vulkan descriptor stub resources";
+    gs->DestroyNativeRendererObjects();
+    gs->Shutdown();
+    report.elapsed_ms = elapsed_ms();
+    return report;
+  }
+  {
+    VkSamplerCreateInfo sampler_info{};
+    sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampler_info.magFilter = VK_FILTER_LINEAR;
+    sampler_info.minFilter = VK_FILTER_LINEAR;
+    sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.maxLod = VK_LOD_CLAMP_NONE;
+    if (vulkan_device->functions().vkCreateSampler(vulkan_device->device(), &sampler_info, nullptr,
+                                                   &gs->null_sampler_) != VK_SUCCESS ||
+        !gs->CreateNativeDescriptors() || !gs->CreateResolveConversionObjects()) {
+      report.error = "Failed to create Vulkan pipeline layouts";
+      gs->DestroyNativeRendererObjects();
+      gs->Shutdown();
+      report.elapsed_ms = elapsed_ms();
+      return report;
+    }
+  }
+  (void)gs->CreateTextureDetileObjects();
+  (void)gs->smaa_pipeline_.WarmUp(vulkan_device, gs->native_pipeline_cache_);
+
+  // Phase 2: Warm all bundled stock SPIR-V shaders + overrides + colorless/early-test variants.
+  progress.phase.store(2, std::memory_order_release);
+  report.shaders_total = static_cast<uint32_t>(g_shaderCacheEntryCount);
+  progress.total.store(static_cast<int32_t>(g_shaderCacheEntryCount), std::memory_order_relaxed);
+  progress.done.store(0, std::memory_order_relaxed);
+
+  for (size_t i = 0; i < g_shaderCacheEntryCount; ++i) {
+    if (progress.cancel_requested.load(std::memory_order_acquire)) break;
+    const ShaderCacheEntry& entry = g_shaderCacheEntries[i];
+    const auto stage = DetectSpirvEntryStage(gs->shader_cache_data_, entry);
+    if (stage) {
+      RegisterShaderCommand cmd{};
+      cmd.shader = static_cast<uint32_t>(i + 1);
+      cmd.stage = *stage;
+      cmd.hash = entry.hash;
+      gs->RegisterShader(cmd);
+    }
+    ++report.shaders_warmed;
+    progress.shaders_warmed.store(report.shaders_warmed, std::memory_order_relaxed);
+    progress.done.store(static_cast<int32_t>(i + 1), std::memory_order_relaxed);
+  }
+
+  // Warm temporal shader modules as well if the archive is present.
+  if (include_temporal && !progress.cancel_requested.load(std::memory_order_acquire) &&
+      !resources_dir.empty()) {
+    const auto temporal_path = resources_dir / "shaders" / "vulkan-temporal.bin";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(temporal_path, ec)) {
+      std::string err;
+      if (gs->temporal_shader_archive_.Load(temporal_path, err)) {
+        for (const auto& rec : gs->temporal_shader_archive_.records()) {
+          if (progress.cancel_requested.load(std::memory_order_acquire)) break;
+          NativeShader dummy{};
+          dummy.hash = rec.hash;
+          dummy.stage = (rec.flags & 1u) ? ShaderStage::kVertex : ShaderStage::kPixel;
+          const bool overridden = (rec.flags & 2u) != 0;
+          const bool late = (rec.flags & 4u) != 0;
+          if (gs->GetTemporalShaderModule(&dummy, overridden, late)) {
+            ++report.temporal_warmed;
+          }
+        }
+        gs->DestroyTemporalResources();
+      }
+    }
+  }
+
+  // Phase 3: Import active, inherited-driver, and bundled seed recipes and compile in parallel.
+  if (!progress.cancel_requested.load(std::memory_order_acquire)) {
+    gs->native_pipeline_compiler_ = std::make_unique<NativePipelineCompilerState>();
+    const size_t workers = std::clamp<size_t>(std::thread::hardware_concurrency(), 2u, 6u);
+    gs->native_pipeline_compiler_->compiler =
+        std::make_unique<NativePipelineCompilerState::Compiler>(
+            NativePipelineCompilerState::kMaximumRecipes, [] {}, workers);
+
+    gs->LoadNativePipelineRecipes();
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(active_cache_path.parent_path(), ec)) {
+      if (ec) break;
+      if (entry.path().extension() == ".recipes") {
+        gs->ImportNativePipelineRecipesFile(entry.path());
+      }
+    }
+    if (!resources_dir.empty()) {
+      const auto seed_path = resources_dir / "seed_recipes.bin";
+      if (std::filesystem::is_regular_file(seed_path, ec)) {
+        gs->ImportNativePipelineRecipesFile(seed_path);
+      }
+    }
+
+    const uint32_t queued = static_cast<uint32_t>(gs->native_pipeline_compiler_->replay.size());
+    report.recipes_loaded = queued;
+    progress.recipes_total.store(queued, std::memory_order_relaxed);
+    progress.total.store(static_cast<int32_t>(std::max<uint32_t>(queued, 1u)),
+                         std::memory_order_relaxed);
+    progress.done.store(0, std::memory_order_relaxed);
+    progress.phase.store(3, std::memory_order_release);
+
+    gs->native_pipeline_compiler_->shader_generation.fetch_add(1, std::memory_order_relaxed);
+    gs->ReplayNativePipelineRecipes();
+
+    if (queued > 0) {
+      for (;;) {
+        if (progress.cancel_requested.load(std::memory_order_acquire)) {
+          gs->native_pipeline_compiler_->compiler->Stop();
+          break;
+        }
+        const size_t remaining = gs->native_pipeline_compiler_->compiler->PendingOrActiveCount();
+        const uint32_t completed = remaining <= queued ? queued - static_cast<uint32_t>(remaining) : 0u;
+        progress.pipelines_compiled.store(completed, std::memory_order_relaxed);
+        progress.done.store(static_cast<int32_t>(completed), std::memory_order_relaxed);
+        if (remaining == 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      }
+      gs->DrainNativePipelineCompiles();
+      report.pipelines_compiled = static_cast<uint32_t>(gs->native_pipelines_.size());
+    }
+    progress.pipelines_compiled.store(report.pipelines_compiled, std::memory_order_relaxed);
+
+    // Ensure at least the warmed SMAA / shader cache state is written on first launch.
+    if (report.pipelines_compiled > 0 || !std::filesystem::exists(active_cache_path, ec)) {
+      gs->native_pipeline_cache_generation_.fetch_add(1, std::memory_order_release);
+    }
+    gs->SaveNativePipelineCache();
+    ec.clear();
+    if (std::filesystem::is_regular_file(active_cache_path, ec)) {
+      report.pipeline_cache_bytes = std::filesystem::file_size(active_cache_path, ec);
+    }
+  }
+
+  gs->DestroyNativeRendererObjects();
+  gs->DestroyShaderResources();
+  gs->Shutdown();
+  report.ok = !progress.cancel_requested.load(std::memory_order_acquire);
+  if (!report.ok && report.error.empty()) report.error = "Cancelled";
+  report.elapsed_ms = elapsed_ms();
+  return report;
+}
+#endif
 
 }  // namespace rex::graphics::gta4_native

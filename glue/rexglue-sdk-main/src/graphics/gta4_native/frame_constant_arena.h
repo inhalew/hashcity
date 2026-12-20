@@ -118,9 +118,16 @@ class FrameGenerationMap {
   };
 
   // The fragment comes from the top of a multiplied hash, so it varies even
-  // when the hash is the identity of an aligned key.
-  static uint64_t Tag(size_t hash) {
-    return (uint64_t(hash) * 0x9E3779B97F4A7C15ull) >> (64 - kTagBits);
+  // when the hash is the identity of an aligned key. Spreading both index and
+  // tag via Fibonacci hashing eliminates linear-probing clusters for monotonic/ID keys.
+  static uint64_t MixHash(size_t hash) noexcept {
+    return uint64_t(hash) * 0x9E3779B97F4A7C15ull;
+  }
+  static uint64_t TagFromMixed(uint64_t mixed) noexcept {
+    return mixed >> (64 - kTagBits);
+  }
+  static size_t IndexFromMixed(uint64_t mixed, size_t mask) noexcept {
+    return static_cast<size_t>((mixed >> 24) & mask);
   }
 
   Bucket* FindBucket(const Key& key) {
@@ -131,10 +138,10 @@ class FrameGenerationMap {
     if (buckets_.empty()) {
       return nullptr;
     }
-    const size_t hash = hasher_(key);
-    const uint64_t wanted = (generation_ << kTagBits) | Tag(hash);
+    const uint64_t mixed = MixHash(hasher_(key));
+    const uint64_t wanted = (generation_ << kTagBits) | TagFromMixed(mixed);
     const size_t mask = buckets_.size() - 1;
-    size_t index = hash & mask;
+    size_t index = IndexFromMixed(mixed, mask);
     for (size_t probe = 0; probe < buckets_.size(); ++probe) {
       const uint64_t stamp = stamps_[index];
       if ((stamp >> kTagBits) != generation_) {
@@ -186,15 +193,15 @@ class FrameGenerationMap {
     if (buckets_.empty()) {
       return nullptr;
     }
-    const size_t hash = hasher_(key);
+    const uint64_t mixed = MixHash(hasher_(key));
     const size_t mask = buckets_.size() - 1;
-    size_t index = hash & mask;
+    size_t index = IndexFromMixed(mixed, mask);
     for (size_t probe = 0; probe < buckets_.size(); ++probe) {
       if ((stamps_[index] >> kTagBits) != generation_) {
         Bucket& bucket = buckets_[index];
         bucket.key = key;
         bucket.value = value;
-        stamps_[index] = (generation_ << kTagBits) | Tag(hash);
+        stamps_[index] = (generation_ << kTagBits) | TagFromMixed(mixed);
         ++size_;
         return &bucket;
       }

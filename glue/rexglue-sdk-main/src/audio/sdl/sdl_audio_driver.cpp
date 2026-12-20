@@ -36,6 +36,9 @@ namespace rex::audio::sdl {
 
 namespace {
 
+std::atomic<uint64_t> g_audio_underrun_blocks{0};
+std::atomic<uint64_t> g_audio_filled_blocks{0};
+
 struct SDLSubsystemResult {
   bool success = false;
   std::string error;
@@ -55,12 +58,24 @@ void SDLCALL ShutdownAudioSubsystem(void*) {
 
 }  // namespace
 
+uint64_t GetAudioUnderrunBlockCount() {
+  return g_audio_underrun_blocks.load(std::memory_order_relaxed);
+}
+
+uint64_t GetAudioFilledBlockCount() {
+  return g_audio_filled_blocks.load(std::memory_order_relaxed);
+}
+
+void ResetAudioBlockCounters() {
+  g_audio_underrun_blocks.store(0, std::memory_order_relaxed);
+  g_audio_filled_blocks.store(0, std::memory_order_relaxed);
+}
+
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
     : AudioDriver(memory), semaphore_(semaphore) {}
 
 SDLAudioDriver::~SDLAudioDriver() {
-  assert_true(frames_queued_.empty());
-  assert_true(frames_unused_.empty());
+  Shutdown();
 }
 
 bool SDLAudioDriver::Initialize() {
@@ -73,6 +88,12 @@ bool SDLAudioDriver::Initialize() {
 
   // Set app name for audio device identification
   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
+
+  ring_storage_ = std::make_unique<float[]>(kRingCapacity * frame_samples_);
+  write_index_.store(0, std::memory_order_relaxed);
+  read_index_.store(0, std::memory_order_relaxed);
+  last_samples_.fill(0.0f);
+  in_underrun_ = false;
 
   SDLSubsystemResult subsystem_result;
   if (SDL_IsMainThread()) {
@@ -99,8 +120,9 @@ bool SDLAudioDriver::Initialize() {
   desired_spec.freq = frame_frequency_;
   desired_spec.format = SDL_AUDIO_F32LE;
   if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &preferred_spec, nullptr)) {
+    const char* dev_name = SDL_GetAudioDeviceName(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
     REXAPU_INFO("Default playback device '{}' prefers {} Hz, {} channels, format {}",
-                SDL_GetAudioDeviceName(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK), preferred_spec.freq,
+                dev_name ? dev_name : "unknown", preferred_spec.freq,
                 preferred_spec.channels, uint32_t(preferred_spec.format));
   } else {
     REXAPU_WARN("SDL_GetAudioDeviceFormat() before open failed: {}", SDL_GetError());
@@ -176,31 +198,30 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
   }
 
   const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
-  float* output_frame;
-  {
-    std::unique_lock<std::mutex> guard(frames_mutex_);
-    if (frames_unused_.empty()) {
-      output_frame = new float[frame_samples_];
-    } else {
-      output_frame = frames_unused_.top();
-      frames_unused_.pop();
+  const uint32_t w = write_index_.load(std::memory_order_relaxed);
+  const uint32_t r = read_index_.load(std::memory_order_acquire);
+  const uint32_t depth = w - r;
+  if (depth >= kRingCapacity || !ring_storage_) {
+    static std::atomic<bool> overflow_logged{false};
+    if (!overflow_logged.exchange(true, std::memory_order_relaxed)) {
+      REXAPU_WARN("SDLAudioDriver: ring buffer full (depth={}), dropping frame", depth);
     }
+    const bool released = semaphore_->Release(1, nullptr);
+    assert_true(released);
+    return;
   }
 
-  std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
+  float* slot = &ring_storage_[size_t(w & kRingMask) * frame_samples_];
+  std::memcpy(slot, input_frame, frame_size_);
 
-  static uint32_t sdl_submit_count = 0;
-  if (sdl_submit_count < 10) {
+  static std::atomic<uint32_t> sdl_submit_count{0};
+  if (sdl_submit_count.fetch_add(1, std::memory_order_relaxed) < 10) {
     REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
-                 frames_queued_.size() + 1);
-    sdl_submit_count++;
+                 depth + 1);
   }
 
-  {
-    std::unique_lock<std::mutex> guard(frames_mutex_);
-    frames_queued_.push(output_frame);
-    PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
-  }
+  write_index_.store(w + 1, std::memory_order_release);
+  PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(depth + 1));
 }
 
 void SDLAudioDriver::Pause() {
@@ -237,11 +258,9 @@ void SDLAudioDriver::Flush() {
 }
 
 void SDLAudioDriver::FlushQueuedFrames() {
-  std::unique_lock<std::mutex> guard(frames_mutex_);
-  while (!frames_queued_.empty()) {
-    frames_unused_.push(frames_queued_.front());
-    frames_queued_.pop();
-  }
+  read_index_.store(write_index_.load(std::memory_order_acquire), std::memory_order_release);
+  last_samples_.fill(0.0f);
+  in_underrun_ = false;
 }
 
 void SDLAudioDriver::Shutdown() {
@@ -258,15 +277,8 @@ void SDLAudioDriver::Shutdown() {
     }
     sdl_initialized_ = false;
   }
-  std::unique_lock<std::mutex> guard(frames_mutex_);
-  while (!frames_unused_.empty()) {
-    delete[] frames_unused_.top();
-    frames_unused_.pop();
-  }
-  while (!frames_queued_.empty()) {
-    delete[] frames_queued_.front();
-    frames_queued_.pop();
-  }
+  read_index_.store(write_index_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  ring_storage_.reset();
 }
 
 void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
@@ -277,8 +289,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     return;
   }
   const auto driver = static_cast<SDLAudioDriver*>(userdata);
-  const int sample_count =
-      static_cast<int>(channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
+  const uint8_t out_channels = std::max<uint8_t>(driver->sdl_device_channels_, 1);
+  const int sample_count = static_cast<int>(channel_samples_ * out_channels);
   const int len = static_cast<int>(sizeof(float) * sample_count);
   float* data = SDL_stack_alloc(float, sample_count);
   if (!data) {
@@ -288,27 +300,52 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   // Gaps (no guest frame ready, silence played) counted and logged every
   // 10 s with the queue depth, so stutter reports can tell a starved guest
   // producer from an output-side problem.
-  static uint32_t silent_fills = 0;
-  static uint32_t filled = 0;
-  static auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  static std::atomic<uint32_t> silent_fills{0};
+  static std::atomic<uint32_t> filled{0};
+  static std::atomic<int64_t> next_report_ms{
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          (std::chrono::steady_clock::now() + std::chrono::seconds(10)).time_since_epoch())
+          .count()};
+  constexpr int kFadeFrames = 64;
   while (additional_amount > 0) {
-    static uint32_t sdl_callback_count = 0;
-    std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-    if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
-      if (silent_fills) {
-        REXAPU_WARN("audio: {} of {} blocks were silence (no guest frame ready), {} queued",
-                    silent_fills, silent_fills + filled, driver->frames_queued_.size());
+    const uint32_t r = driver->read_index_.load(std::memory_order_relaxed);
+    const uint32_t w = driver->write_index_.load(std::memory_order_acquire);
+    const uint32_t queued = w - r;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    int64_t due_ms = next_report_ms.load(std::memory_order_relaxed);
+    if (now_ms >= due_ms &&
+        next_report_ms.compare_exchange_strong(due_ms, now_ms + 10000,
+                                               std::memory_order_relaxed)) {
+      const uint32_t s = silent_fills.exchange(0, std::memory_order_relaxed);
+      const uint32_t f = filled.exchange(0, std::memory_order_relaxed);
+      if (s) {
+        REXAPU_WARN("audio: {} of {} blocks were silence (no guest frame ready), {} queued", s,
+                    s + f, queued);
       }
-      silent_fills = filled = 0;
-      next_report = now + std::chrono::seconds(10);
     }
-    if (driver->frames_queued_.empty()) {
-      ++silent_fills;
-      if (sdl_callback_count < 10) {
+    if (r == w || !driver->ring_storage_) {
+      static std::atomic<uint32_t> sdl_callback_count{0};
+      silent_fills.fetch_add(1, std::memory_order_relaxed);
+      g_audio_underrun_blocks.fetch_add(1, std::memory_order_relaxed);
+      if (sdl_callback_count.fetch_add(1, std::memory_order_relaxed) < 10) {
         REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
-        sdl_callback_count++;
       }
       std::memset(data, 0, len);
+      if (!driver->in_underrun_) {
+        // 64-sample (~1.33 ms) fade-out prevents audible clicks on underrun entry.
+        const int fade = std::min<int>(kFadeFrames, static_cast<int>(channel_samples_));
+        const float inv = 1.0f / static_cast<float>(fade);
+        for (int f = 0; f < fade; ++f) {
+          const float gain = 1.0f - static_cast<float>(f + 1) * inv;
+          for (uint8_t ch = 0; ch < out_channels; ++ch) {
+            data[f * out_channels + ch] = driver->last_samples_[ch] * gain;
+          }
+        }
+        driver->last_samples_.fill(0.0f);
+        driver->in_underrun_ = true;
+      }
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
         break;
@@ -316,8 +353,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       additional_amount -= len;
     } else {
       ++filled;
-      auto buffer = driver->frames_queued_.front();
-      driver->frames_queued_.pop();
+      g_audio_filled_blocks.fetch_add(1, std::memory_order_relaxed);
+      const float* buffer = &driver->ring_storage_[size_t(r & kRingMask) * frame_samples_];
       if (REXCVAR_GET(audio_mute)) {
         std::memset(data, 0, len);
       } else {
@@ -332,14 +369,29 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
             assert_unhandled_case(driver->sdl_device_channels_);
             break;
         }
+        if (driver->in_underrun_) {
+          const int fade = std::min<int>(kFadeFrames, static_cast<int>(channel_samples_));
+          const float inv = 1.0f / static_cast<float>(fade);
+          for (int f = 0; f < fade; ++f) {
+            const float gain = static_cast<float>(f + 1) * inv;
+            for (uint8_t ch = 0; ch < out_channels; ++ch) {
+              data[f * out_channels + ch] *= gain;
+            }
+          }
+          driver->in_underrun_ = false;
+        }
+      }
+      const size_t tail_base = size_t(channel_samples_ - 1) * out_channels;
+      for (uint8_t ch = 0; ch < out_channels && ch < 6; ++ch) {
+        driver->last_samples_[ch] = data[tail_base + ch];
       }
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
-        driver->frames_unused_.push(buffer);
+        driver->read_index_.store(r + 1, std::memory_order_release);
+        driver->semaphore_->Release(1, nullptr);
         break;
       }
-      driver->frames_unused_.push(buffer);
-
+      driver->read_index_.store(r + 1, std::memory_order_release);
       auto ret = driver->semaphore_->Release(1, nullptr);
       assert_true(ret);
       additional_amount -= len;

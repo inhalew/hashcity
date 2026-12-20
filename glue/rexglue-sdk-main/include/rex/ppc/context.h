@@ -24,6 +24,10 @@
 #include <simde/x86/sse.h>
 #include <simde/x86/sse4.1.h>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 //=============================================================================
 // PPCFunc Type Definition
 //=============================================================================
@@ -138,6 +142,18 @@ struct CRRegister {
   }
 
   inline void setFromMask(simde__m128 mask, int imm) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (imm == 0xF) {
+      int32x4_t v;
+      std::memcpy(&v, &mask, sizeof(v));
+      const uint32x4_t s = vcltzq_s32(v);
+      lt = vminvq_u32(s) != 0;
+      gt = 0;
+      eq = vmaxvq_u32(s) == 0;
+      so = 0;
+      return;
+    }
+#endif
     int m = simde_mm_movemask_ps(mask);
     lt = m == imm;
     gt = 0;
@@ -146,6 +162,18 @@ struct CRRegister {
   }
 
   inline void setFromMask(simde__m128i mask, int imm) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (imm == 0xFFFF) {
+      int8x16_t v;
+      std::memcpy(&v, &mask, sizeof(v));
+      const uint8x16_t s = vcltzq_s8(v);
+      lt = vminvq_u8(s) != 0;
+      gt = 0;
+      eq = vmaxvq_u8(s) == 0;
+      so = 0;
+      return;
+    }
+#endif
     int m = simde_mm_movemask_epi8(mask);
     lt = m == imm;
     gt = 0;
@@ -182,9 +210,15 @@ constexpr uint32_t kRoundDown = 0x03;
 constexpr uint32_t kRoundMask = 0x03;
 
 struct FPSCRRegister {
-  uint32_t csr;
+  uint32_t csr = 0;
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // ARM64 FPCR.RMode: 00=RN, 01=RP (+Inf/Up), 10=RM (-Inf/Down), 11=RZ.
+  static constexpr size_t HostToGuest[] = {kRoundNearest, kRoundUp, kRoundDown, kRoundTowardZero};
+#else
+  // x86 MXCSR.RC: 00=RN, 01=Down, 10=Up, 11=RZ.
   static constexpr size_t HostToGuest[] = {kRoundNearest, kRoundDown, kRoundUp, kRoundTowardZero};
+#endif
 
   using Platform = platform::FPSCRPlatform;
   static constexpr size_t RoundShift = Platform::RoundShift;
@@ -200,38 +234,63 @@ struct FPSCRRegister {
   }
 
   inline void storeFromGuest(uint32_t value) noexcept {
-    csr &= ~RoundMaskVal;
-    csr |= Platform::GuestToHost[value & kRoundMask];
-    setcsr(csr);
+    const uint32_t next = (csr & ~RoundMaskVal) | Platform::GuestToHost[value & kRoundMask];
+    if (next != csr) [[unlikely]] {
+      csr = next;
+      setcsr(csr);
+    }
   }
 
   inline void enableFlushModeUnconditional() noexcept {
-    csr |= FlushMask;
-    setcsr(csr);
-  }
-
-  inline void disableFlushModeUnconditional() noexcept {
-    csr &= ~FlushMask;
-    setcsr(csr);
-  }
-
-  inline void enableFlushMode() noexcept {
+#if defined(__aarch64__) && defined(__ANDROID__)
+    return;
+#else
     if ((csr & FlushMask) != FlushMask) [[unlikely]] {
       csr |= FlushMask;
       setcsr(csr);
     }
+#endif
   }
 
-  inline void disableFlushMode() noexcept {
+  inline void disableFlushModeUnconditional() noexcept {
+#if defined(__aarch64__) && defined(__ANDROID__)
+    return;
+#else
     if ((csr & FlushMask) != 0) [[unlikely]] {
       csr &= ~FlushMask;
       setcsr(csr);
     }
+#endif
+  }
+
+  inline void enableFlushMode() noexcept {
+#if defined(__aarch64__) && defined(__ANDROID__)
+    return;
+#else
+    if ((csr & FlushMask) != FlushMask) [[unlikely]] {
+      csr |= FlushMask;
+      setcsr(csr);
+    }
+#endif
+  }
+
+  inline void disableFlushMode() noexcept {
+#if defined(__aarch64__) && defined(__ANDROID__)
+    return;
+#else
+    if ((csr & FlushMask) != 0) [[unlikely]] {
+      csr &= ~FlushMask;
+      setcsr(csr);
+    }
+#endif
   }
 
   inline void InitHost() noexcept {
     csr = getcsr();
     Platform::InitHostExceptions(csr);
+#if defined(__aarch64__) && defined(__ANDROID__)
+    csr |= FlushMask;
+#endif
     setcsr(csr);
   }
 };

@@ -13,8 +13,10 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <queue>
+#include <thread>
 
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/register_file.h>
@@ -59,6 +61,8 @@ class XmaDecoder {
 
  private:
   void WorkerThreadMain();
+  void HelperThreadMain();
+  void ProcessReadyContext(uint32_t context_index);
 
   static uint32_t MMIOReadRegisterThunk(void* ppc_context, XmaDecoder* as, uint32_t addr) {
     return as->ReadRegister(addr);
@@ -75,6 +79,14 @@ class XmaDecoder {
   std::atomic<bool> worker_running_ = {false};
   system::object_ref<system::XHostThread> worker_thread_;
   std::unique_ptr<rex::thread::Event> work_event_ = nullptr;
+  std::thread helper_thread_;
+  std::mutex helper_mutex_;
+  std::condition_variable helper_cv_;
+  std::condition_variable helper_done_cv_;
+  bool helper_stop_ = false;
+  bool helper_active_ = false;
+  std::atomic<uint32_t> batch_next_{0};
+  uint32_t batch_count_ = 0;
 
   std::atomic<bool> paused_ = false;
   rex::thread::Fence pause_fence_;   // Signaled when worker paused.
@@ -85,6 +97,7 @@ class XmaDecoder {
   static const uint32_t kContextCount = 320;
   static const uint32_t kContextsPerKickRegister = 32;
   static const uint32_t kKickRegisterCount = kContextCount / kContextsPerKickRegister;
+  std::array<uint32_t, kContextCount> batch_{};
   XmaContext contexts_[kContextCount];
   bit::BitMap context_bitmap_;
   std::array<std::atomic<uint32_t>, kKickRegisterCount> ready_context_words_{};

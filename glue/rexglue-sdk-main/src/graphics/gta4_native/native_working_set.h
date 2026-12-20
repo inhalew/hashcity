@@ -83,7 +83,11 @@ class NativeDescriptorWorkingSet {
     if (!active_pages_ && !StartPage())
       return std::nullopt;
     auto fits = [&](const Page& page) {
-      return page.image_lookup.size() + Missing(page.image_lookup, images) <= image_capacity_ &&
+      const bool imgs_ok =
+          page.image_lookup.size() + Stages <= image_capacity_ ||
+          page.image_lookup.size() + Missing(page.image_lookup, images) <= image_capacity_;
+      if (!imgs_ok) return false;
+      return page.sampler_lookup.size() + Stages <= sampler_capacity_ ||
              page.sampler_lookup.size() + Missing(page.sampler_lookup, samplers) <= sampler_capacity_;
     };
     if (!fits(pages_[active_pages_ - 1])) {
@@ -118,7 +122,7 @@ class NativeDescriptorWorkingSet {
                         const std::array<uint64_t, Stages>& keys) {
     size_t count = 0;
     for (size_t i = 0; i < Stages; ++i)
-      if (!lookup.Find(keys[i]) &&
+      if (keys[i] != 0 && !lookup.Find(keys[i]) &&
           std::find(keys.begin(), keys.begin() + i, keys[i]) == keys.begin() + i)
         ++count;
     return count;
@@ -127,6 +131,7 @@ class NativeDescriptorWorkingSet {
                          const FrameGenerationMap<uint64_t, uint32_t>& previous,
                          std::vector<uint64_t>& values, uint64_t key,
                          uint32_t capacity, size_t& free_cursor) {
+    if (key == 0) return 0;
     if (const auto* existing = lookup.Find(key)) return *existing;
     uint32_t index = UINT32_MAX;
     if (const auto* old = previous.Find(key); old && *old < values.size() && !values[*old]) {

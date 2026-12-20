@@ -379,17 +379,19 @@ inline thread_local i32 ppc_global_lock_depth_ = 0;
 
 #define REX_CHECK_GLOBAL_LOCK() (ppc_global_lock_depth_ ? u64{0} : u64{0x8000})
 
-#define REX_ENTER_GLOBAL_LOCK()                          \
-  do {                                                   \
-    rex::thread::global_critical_region::LockSpinning(); \
-    ++ppc_global_lock_depth_;                            \
+#define REX_ENTER_GLOBAL_LOCK()                            \
+  do {                                                     \
+    if (ppc_global_lock_depth_++ == 0) {                   \
+      rex::thread::global_critical_region::LockSpinning(); \
+    }                                                      \
   } while (0)
 
 #define REX_LEAVE_GLOBAL_LOCK()                                                             \
   do {                                                                                      \
     assert(ppc_global_lock_depth_ >= 1 && "LeaveGlobalLock called without EnterGlobalLock"); \
-    --ppc_global_lock_depth_;                                                               \
-    rex::thread::global_critical_region::mutex().unlock();                                  \
+    if (--ppc_global_lock_depth_ == 0) {                                                    \
+      rex::thread::global_critical_region::mutex().unlock();                                \
+    }                                                                                       \
   } while (0)
 
 //=============================================================================

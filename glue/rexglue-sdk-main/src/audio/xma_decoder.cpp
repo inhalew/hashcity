@@ -13,6 +13,7 @@
 #include <sys/resource.h>
 #include <android/log.h>
 #include <cerrno>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 #include <bit>
@@ -20,6 +21,7 @@
 #include <rex/audio/xma/context.h>
 #include <rex/audio/handoff_trace.h>
 #include <rex/audio/xma/decoder.h>
+#include "xma_decoder_lifecycle.h"
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/diagnostics/gta4_transition.h>
@@ -33,6 +35,7 @@
 #include <rex/system/xthread.h>
 
 extern "C" {
+#include "libavcodec/avcodec.h"
 #include "libavutil/log.h"
 }  // extern "C"
 
@@ -67,7 +70,9 @@ namespace rex::audio {
 XmaDecoder::XmaDecoder(runtime::FunctionDispatcher* function_dispatcher)
     : memory_(function_dispatcher->memory()), function_dispatcher_(function_dispatcher) {}
 
-XmaDecoder::~XmaDecoder() = default;
+XmaDecoder::~XmaDecoder() {
+  Shutdown();
+}
 
 void av_log_callback(void* avcl, int level, const char* fmt, va_list va) {
   if (!REXCVAR_GET(ffmpeg_verbose) && level > AV_LOG_WARNING) {
@@ -132,6 +137,15 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   register_file_[XmaRegister::NextContextIndex] = 1;
   context_bitmap_.Resize(kContextCount);
 
+  WarmXmaCodecPool(avcodec_find_decoder(AV_CODEC_ID_XMAFRAMES));
+
+  {
+    std::lock_guard lock(helper_mutex_);
+    helper_stop_ = false;
+    helper_active_ = false;
+  }
+  helper_thread_ = std::thread([this]() { HelperThreadMain(); });
+
   worker_running_ = true;
   work_event_ = rex::thread::Event::CreateAutoResetEvent(false);
   assert_not_null(work_event_);
@@ -147,6 +161,51 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   return X_STATUS_SUCCESS;
 }
 
+void XmaDecoder::ProcessReadyContext(uint32_t context_index) {
+  const uint32_t word_index = context_index / kContextsPerKickRegister;
+  XmaContext& context = contexts_[context_index];
+  diagnostics::gta4_transition::Record(
+      diagnostics::gta4_transition::EventSource::kXma,
+      diagnostics::gta4_transition::EventType::kXmaContextBegin, 0, 0,
+      0, diagnostics::gta4_transition::kFlagBefore, context_index,
+      context.guest_ptr(), word_index);
+  const bool worked = context.Work();
+  context.SignalWorkDone();
+  if (worked) {
+    PROFILE_XMA_FRAME_DECODED();
+  }
+  diagnostics::gta4_transition::Record(
+      diagnostics::gta4_transition::EventSource::kXma,
+      diagnostics::gta4_transition::EventType::kXmaContextEnd, 0, 0,
+      0, worked ? diagnostics::gta4_transition::kFlagAfter
+                : diagnostics::gta4_transition::kFlagError,
+      context_index, context.guest_ptr(), word_index);
+}
+
+void XmaDecoder::HelperThreadMain() {
+#if defined(__ANDROID__)
+  pthread_setname_np(pthread_self(), "XMA Decoder 2");
+  setpriority(PRIO_PROCESS, gettid(), -16);
+#endif
+  for (;;) {
+    {
+      std::unique_lock lock(helper_mutex_);
+      helper_cv_.wait(lock, [this]() { return helper_stop_ || helper_active_; });
+      if (helper_stop_) return;
+    }
+    while (worker_running_) {
+      const uint32_t idx = batch_next_.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= batch_count_) break;
+      ProcessReadyContext(batch_[idx]);
+    }
+    {
+      std::lock_guard lock(helper_mutex_);
+      helper_active_ = false;
+    }
+    helper_done_cv_.notify_one();
+  }
+}
+
 void XmaDecoder::WorkerThreadMain() {
 #if defined(__ANDROID__)
   // Same reason as the macOS QoS above: render threads saturate the big
@@ -154,7 +213,7 @@ void XmaDecoder::WorkerThreadMain() {
   // -16 is Android's ANDROID_PRIORITY_AUDIO, which apps may request.
   {
     const int result = setpriority(PRIO_PROCESS, gettid(), -16);
-    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "audio-priority %s tid=%d result=%d errno=%d",
+    __android_log_print(ANDROID_LOG_WARN, "HashCity", "audio-priority %s tid=%d result=%d errno=%d",
                         "xma_decoder.cpp", int(gettid()), result, result ? errno : 0);
   }
 #endif
@@ -162,6 +221,7 @@ void XmaDecoder::WorkerThreadMain() {
     // Process only contexts made ready by a kick instead of scanning all 320
     // hardware slots. Work disables the context after servicing the kick, so
     // a later decode is scheduled only by the guest's next kick.
+    batch_count_ = 0;
     for (uint32_t word_index = 0; word_index < kKickRegisterCount && worker_running_;
          ++word_index) {
       uint32_t ready = ready_context_words_[word_index].exchange(0, std::memory_order_acq_rel);
@@ -171,28 +231,32 @@ void XmaDecoder::WorkerThreadMain() {
             diagnostics::gta4_transition::EventType::kXmaWorkerBegin, 0, 0, 0,
             diagnostics::gta4_transition::kFlagBefore, word_index, ready);
       }
-      while (ready && worker_running_) {
+      while (ready && batch_count_ < kContextCount) {
         const uint32_t bit_index = static_cast<uint32_t>(std::countr_zero(ready));
-        const uint32_t bit = uint32_t{1} << bit_index;
-        ready &= ~bit;
-        const uint32_t context_index = word_index * kContextsPerKickRegister + bit_index;
-        XmaContext& context = contexts_[context_index];
-        diagnostics::gta4_transition::Record(
-            diagnostics::gta4_transition::EventSource::kXma,
-            diagnostics::gta4_transition::EventType::kXmaContextBegin, 0, 0,
-            0, diagnostics::gta4_transition::kFlagBefore, context_index,
-            context.guest_ptr(), word_index);
-        const bool worked = context.Work();
-        if (worked) {
-          context.SignalWorkDone();
-          PROFILE_XMA_FRAME_DECODED();
+        ready &= ~(uint32_t{1} << bit_index);
+        batch_[batch_count_++] = word_index * kContextsPerKickRegister + bit_index;
+      }
+    }
+
+    if (batch_count_ > 0 && worker_running_) {
+      if (batch_count_ <= 2) {
+        for (uint32_t i = 0; i < batch_count_ && worker_running_; ++i) {
+          ProcessReadyContext(batch_[i]);
         }
-        diagnostics::gta4_transition::Record(
-            diagnostics::gta4_transition::EventSource::kXma,
-            diagnostics::gta4_transition::EventType::kXmaContextEnd, 0, 0,
-            0, worked ? diagnostics::gta4_transition::kFlagAfter
-                      : diagnostics::gta4_transition::kFlagError,
-            context_index, context.guest_ptr(), word_index);
+      } else {
+        batch_next_.store(0, std::memory_order_release);
+        {
+          std::lock_guard lock(helper_mutex_);
+          helper_active_ = true;
+        }
+        helper_cv_.notify_one();
+        while (worker_running_) {
+          const uint32_t idx = batch_next_.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= batch_count_) break;
+          ProcessReadyContext(batch_[idx]);
+        }
+        std::unique_lock lock(helper_mutex_);
+        helper_done_cv_.wait(lock, [this]() { return !helper_active_ || helper_stop_; });
       }
     }
 
@@ -208,10 +272,28 @@ void XmaDecoder::WorkerThreadMain() {
 
 void XmaDecoder::Shutdown() {
   if (!worker_thread_) {
+    {
+      std::lock_guard lock(helper_mutex_);
+      helper_stop_ = true;
+    }
+    helper_cv_.notify_all();
+    if (helper_thread_.joinable()) {
+      helper_thread_.join();
+    }
+    ShutdownXmaCodecPool();
     return;
   }
 
   worker_running_ = false;
+  {
+    std::lock_guard lock(helper_mutex_);
+    helper_stop_ = true;
+  }
+  helper_cv_.notify_all();
+  helper_done_cv_.notify_all();
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    contexts_[i].SignalWorkDone();
+  }
 
   if (work_event_) {
     work_event_->Set();
@@ -227,6 +309,11 @@ void XmaDecoder::Shutdown() {
     REXAPU_WARN("XMA: Worker thread did not exit within 2s, abandoning");
   }
   worker_thread_.reset();
+
+  if (helper_thread_.joinable()) {
+    helper_thread_.join();
+  }
+  ShutdownXmaCodecPool();
 
   if (context_data_first_ptr_) {
     memory()->SystemHeapFree(context_data_first_ptr_);
@@ -350,7 +437,9 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
       if (kicked_value & 1) {
         uint32_t context_id = base_context_id + i;
-        contexts_[context_id].WaitForWorkDone();
+        if (worker_running_) {
+          contexts_[context_id].WaitForWorkDone();
+        }
       }
     }
     diagnostics::gta4_transition::Record(
@@ -375,15 +464,9 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         uint32_t context_id = base_context_id + i;
         auto& context = contexts_[context_id];
         context.Disable();
-        // [XMA fix] Added Block(false) after Disable(). Without this, the game
-        // could call XMADisableContext and start modifying the context struct
-        // while a decode was still in progress on the worker thread. Block()
-        // waits for the context mutex to be free (poll=false means wait, not spin).
-        context.Block(false);
+        context.SignalWorkDone();
       }
     }
-    // Signal the decoder thread to start processing.
-    // work_event_->Set();
   } else if (r >= XmaRegister::Context0Clear && r <= XmaRegister::Context9Clear) {
     // Context clear command.
     // This will reset the given hardware contexts.
@@ -400,6 +483,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         uint32_t context_id = base_context_id + i;
         XmaContext& context = contexts_[context_id];
         context.Clear();
+        context.SignalWorkDone();
       }
     }
   } else {

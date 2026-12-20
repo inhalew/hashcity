@@ -21,7 +21,11 @@
 #include <vector>
 
 #if defined(__ANDROID__) || defined(__linux__)
+#include <linux/futex.h>
 #include <pthread.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 #endif
 
 #include <rex/chrono/clock.h>
@@ -46,7 +50,13 @@
 #include <rex/thread/atomic.h>
 #include <rex/thread/mutex.h>
 
-REXCVAR_DEFINE_UINT32(kernel_spinlock_spins, 64, "Kernel",
+REXCVAR_DEFINE_UINT32(kernel_spinlock_spins,
+#if defined(__ANDROID__)
+                      8,
+#else
+                      64,
+#endif
+                      "Kernel",
                       "Rounds a contended guest spinlock waits on the CPU (watching the lock "
                       "word) before it starts giving up its time slice; 0 yields at once");
 
@@ -356,9 +366,8 @@ u32 KeSetPriorityThread_entry(mapped_void thread_ptr, u32 priority) {
 }
 
 u32 KeSetDisableBoostThread_entry(ppc_ptr_t<X_KTHREAD> thread_ptr, u32 disabled) {
-  auto old_boost_disabled = reinterpret_cast<std::atomic_uint8_t*>(&thread_ptr->boost_disabled)
-                                ->exchange(static_cast<uint8_t>(disabled));
-  return old_boost_disabled;
+  return __atomic_exchange_n(&thread_ptr->boost_disabled, static_cast<uint8_t>(disabled),
+                             __ATOMIC_SEQ_CST);
 }
 
 u32 KeGetCurrentProcessType_entry() {
@@ -397,6 +406,9 @@ u32 KeQueryPerformanceFrequency_entry() {
 }
 
 u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 interval_ptr) {
+  if (!interval_ptr) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
   XThread* thread = XThread::GetCurrentThread();
 
   if (alertable) {
@@ -428,24 +440,32 @@ struct YieldCounter {
 std::mutex g_yield_counters_mutex;
 std::vector<YieldCounter*> g_yield_counters;
 
-YieldCounter& CurrentYieldCounter() {
-  thread_local YieldCounter* counter = [] {
-    auto* created = new YieldCounter();
+struct YieldCounterHandle {
+  YieldCounter counter;
+  YieldCounterHandle() {
 #if defined(__ANDROID__) || defined(__linux__)
-    pthread_getname_np(pthread_self(), created->name, sizeof(created->name));
+    pthread_getname_np(pthread_self(), counter.name, sizeof(counter.name));
 #endif
     std::lock_guard lock(g_yield_counters_mutex);
-    g_yield_counters.push_back(created);
-    return created;
-  }();
-  return *counter;
+    g_yield_counters.push_back(&counter);
+  }
+  ~YieldCounterHandle() {
+    std::lock_guard lock(g_yield_counters_mutex);
+    auto it = std::find(g_yield_counters.begin(), g_yield_counters.end(), &counter);
+    if (it != g_yield_counters.end()) g_yield_counters.erase(it);
+  }
+};
+
+YieldCounter& CurrentYieldCounter() {
+  thread_local YieldCounterHandle handle;
+  return handle.counter;
 }
 
 }  // namespace
 
 std::string TakeYieldCountSummary(size_t max_threads) {
   struct Delta {
-    const char* name;
+    std::string name;
     uint64_t yields;
     uint64_t spins;
   };
@@ -455,11 +475,11 @@ std::string TakeYieldCountSummary(size_t max_threads) {
     for (YieldCounter* counter : g_yield_counters) {
       const uint64_t yields = counter->yields.load(std::memory_order_relaxed);
       const uint64_t spins = counter->spins.load(std::memory_order_relaxed);
-      Delta delta{counter->name, yields - counter->reported_yields,
+      Delta delta{std::string(counter->name), yields - counter->reported_yields,
                   spins - counter->reported_spins};
       counter->reported_yields = yields;
       counter->reported_spins = spins;
-      if (delta.yields || delta.spins) deltas.push_back(delta);
+      if (delta.yields || delta.spins) deltas.push_back(std::move(delta));
     }
   }
   std::sort(deltas.begin(), deltas.end(), [](const Delta& a, const Delta& b) {
@@ -1048,19 +1068,30 @@ static void xeKfLowerIrql(PPCContext* ctx, unsigned char new_irql) {
   pcr->current_irql = new_irql;
 }
 
+#if defined(__ANDROID__) || defined(__linux__)
+namespace {
+struct alignas(64) SpinlockFutexBucket {
+  std::atomic<uint32_t> waiters{0};
+};
+SpinlockFutexBucket g_spinlock_futex_buckets[64];
+inline SpinlockFutexBucket& SpinlockBucketFor(const void* lock_word) noexcept {
+  return g_spinlock_futex_buckets[(reinterpret_cast<uintptr_t>(lock_word) >> 2) & 63u];
+}
+}  // namespace
+#endif
+
 // Guest-memory spinlock helpers - store PCR address as owner (matching xenia).
 // PPCContext* provides r13 (PCR address) without needing XThread::GetCurrentThread().
 uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock, bool change_irql) {
   uint32_t old_irql = change_irql ? xeKfRaiseIrql(ctx, IRQL_DISPATCH) : 0;
   uint32_t pcr_addr = static_cast<uint32_t>(ctx->r13.u64);
   const uint32_t self = rex::byte_swap(pcr_addr);
-  assert_true(lock->prcb_of_owner.value != self);  // self-deadlock detection
+  assert_true(__atomic_load_n(&lock->prcb_of_owner.value, __ATOMIC_RELAXED) != self);  // self-deadlock detection
   if (rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) return old_irql;
   // Guest spinlocks guard a few dozen instructions, and the owner runs on
-  // another core: watching the lock word for a while usually gets it without
-  // a trip through the scheduler (sched_yield costs microseconds and can hand
-  // the core to an unrelated thread). Past the budget the owner was most
-  // likely preempted, so give the core up as before.
+  // another core: pause briefly with isb (ARM64 yield is a 1-cycle NOP that
+  // storms coherency traffic), then yield/futex-sleep so the core cools down
+  // and wakes immediately on release instead of spinning in 50us nanosleeps.
   YieldCounter& counter = CurrentYieldCounter();
   uint32_t rounds = 0;
   const uint32_t spin_rounds = REXCVAR_GET(kernel_spinlock_spins);
@@ -1068,16 +1099,36 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock, bool change_i
     counter.spins.fetch_add(1, std::memory_order_relaxed);
     if (rounds < spin_rounds) {
       ++rounds;
-      for (int i = 0; i < 32 && __atomic_load_n(&lock->prcb_of_owner.value, __ATOMIC_RELAXED);
+      for (int i = 0; i < 8 && __atomic_load_n(&lock->prcb_of_owner.value, __ATOMIC_RELAXED);
            ++i) {
 #if defined(__aarch64__)
-        __asm__ __volatile__("yield");
+        __asm__ __volatile__("isb" ::: "memory");
 #elif defined(__x86_64__) || defined(_M_X64)
         __builtin_ia32_pause();
 #endif
       }
-    } else {
+    } else if (rounds < spin_rounds + 4) {
+      ++rounds;
       rex::thread::MaybeYield();
+    } else {
+#if defined(__ANDROID__) || defined(__linux__)
+      if ((reinterpret_cast<uintptr_t>(&lock->prcb_of_owner.value) & 3u) == 0) {
+        auto& bucket = SpinlockBucketFor(&lock->prcb_of_owner.value);
+        bucket.waiters.fetch_add(1, std::memory_order_seq_cst);
+        const uint32_t cur = __atomic_load_n(&lock->prcb_of_owner.value, __ATOMIC_SEQ_CST);
+        if (cur != 0) {
+          const timespec timeout{0, 500'000};
+          syscall(SYS_futex, &lock->prcb_of_owner.value, FUTEX_WAIT_PRIVATE, cur, &timeout, nullptr,
+                  0);
+        }
+        bucket.waiters.fetch_sub(1, std::memory_order_relaxed);
+      } else {
+        const timespec backoff{0, 50'000};
+        nanosleep(&backoff, nullptr);
+      }
+#else
+      rex::thread::MaybeYield();
+#endif
     }
   } while (!rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value));
   return old_irql;
@@ -1086,7 +1137,17 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock, bool change_i
 void xeKeKfReleaseSpinLock(PPCContext* ctx, X_KSPINLOCK* lock, uint32_t old_irql,
                            bool change_irql) {
   assert_true(lock->prcb_of_owner == static_cast<uint32_t>(ctx->r13.u64));
+#if defined(__ANDROID__) || defined(__linux__)
+  __atomic_exchange_n(&lock->prcb_of_owner.value, 0u, __ATOMIC_SEQ_CST);
+  if (SpinlockBucketFor(&lock->prcb_of_owner.value).waiters.load(std::memory_order_seq_cst) != 0)
+      [[unlikely]] {
+    if ((reinterpret_cast<uintptr_t>(&lock->prcb_of_owner.value) & 3u) == 0) {
+      syscall(SYS_futex, &lock->prcb_of_owner.value, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+  }
+#else
   rex::thread::atomic_store_release(0u, &lock->prcb_of_owner.value);
+#endif
   if (change_irql && old_irql < IRQL_DISPATCH) {
     xeKfLowerIrql(ctx, static_cast<unsigned char>(old_irql));
   }
@@ -1436,17 +1497,21 @@ void ExReleaseReadWriteLock_entry(ppc_ptr_t<X_ERWLOCK> lock_ptr) {
       xeKeReleaseSemaphore(&lock_ptr->reader_semaphore, 1, readers_waiting_count, 0);
       return;
     }
+  } else {
+    auto readers_entry_count = --lock_ptr->readers_entry_count;
+    if (readers_entry_count) {
+      xeKeKfReleaseSpinLock(ctx, &lock_ptr->spin_lock, old_irql);
+      return;
+    }
   }
 
-  auto readers_entry_count = --lock_ptr->readers_entry_count;
-  if (readers_entry_count) {
+  if (lock_ptr->writers_waiting_count) {
+    lock_ptr->writers_waiting_count--;
     xeKeKfReleaseSpinLock(ctx, &lock_ptr->spin_lock, old_irql);
+    xeKeSetEvent(&lock_ptr->writer_event, 1, 0);
     return;
   }
-
-  lock_ptr->writers_waiting_count--;
   xeKeKfReleaseSpinLock(ctx, &lock_ptr->spin_lock, old_irql);
-  xeKeSetEvent(&lock_ptr->writer_event, 1, 0);
 }
 
 // NOTE: This function is very commonly inlined, and probably won't be called!

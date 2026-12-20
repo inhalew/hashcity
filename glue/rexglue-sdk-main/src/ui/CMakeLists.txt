@@ -156,8 +156,12 @@ if(REXGLUE_USE_VULKAN)
     target_link_libraries(rexui PUBLIC
         volk::volk
         GPUOpen::VulkanMemoryAllocator
-        SPIRV-Tools-static
     )
+    if(TARGET SPIRV-Tools-static)
+        target_link_libraries(rexui PUBLIC SPIRV-Tools-static)
+    else()
+        target_link_libraries(rexui PUBLIC SPIRV-Tools-headers)
+    endif()
 endif()
 
 # Native Apple presentation is independent of Vulkan execution.

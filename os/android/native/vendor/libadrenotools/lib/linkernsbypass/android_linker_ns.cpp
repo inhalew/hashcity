@@ -105,8 +105,10 @@ void *linkernsbypass_namespace_dlopen_unique(const char *libPath, const char *li
     std::array<char, 3> sonameOverwrite{};
     snprintf(sonameOverwrite.data(), sonameOverwrite.size(), "%03u", TargetId++);
 
-    if (!elf_soname_patch(libPath, libTargetFd, sonameOverwrite.data()))
+    if (!elf_soname_patch(libPath, libTargetFd, sonameOverwrite.data())) {
+        close(libTargetFd);
         return nullptr;
+    }
 
     // Load our patched library into the hook namespace
     android_dlextinfo hookExtInfo{
@@ -118,7 +120,9 @@ void *linkernsbypass_namespace_dlopen_unique(const char *libPath, const char *li
     // Make a path that looks about right
     snprintf(PathBuf.data(), PathBuf.size(), "/proc/self/fd/%d", libTargetFd);
 
-    return android_dlopen_ext(PathBuf.data(), flags, &hookExtInfo);
+    void *handle = android_dlopen_ext(PathBuf.data(), flags, &hookExtInfo);
+    close(libTargetFd);
+    return handle;
 }
 
 static void *align_ptr(void *ptr) {
@@ -160,7 +164,7 @@ __attribute__((constructor)) static void resolve_linker_symbols() {
     }()};
 
     // Protect the loader_dlopen function to remove the BTI attribute (since this is an internal function that isn't intended to be jumped indirectly to)
-    mprotect(align_ptr(reinterpret_cast<void *>(&loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
+    mprotect(align_ptr(reinterpret_cast<void *>(loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
 
     // Passing dlopen as a caller address tricks the linker into using the internal unrestricted namespace letting us access libraries that are normally forbidden in the classloader namespace imposed on apps
     auto ldHandle{loader_dlopen("ld-android.so", RTLD_LAZY, reinterpret_cast<void *>(&dlopen))};

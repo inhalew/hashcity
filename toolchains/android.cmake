@@ -20,49 +20,39 @@ if(NOT DEFINED ANDROID_NDK)
     if(DEFINED ENV{ANDROID_NDK})
         set(ANDROID_NDK "$ENV{ANDROID_NDK}")
     elseif(DEFINED ENV{ANDROID_HOME})
-        # Try to find latest NDK inside SDK
         file(GLOB _ndk_dirs "$ENV{ANDROID_HOME}/ndk/*")
-        list(SORT _ndk_dirs ORDER DESCENDING)
-        list(GET _ndk_dirs 0 ANDROID_NDK)
+        if(_ndk_dirs)
+            list(SORT _ndk_dirs ORDER DESCENDING)
+            list(GET _ndk_dirs 0 ANDROID_NDK)
+        endif()
     elseif(DEFINED ENV{ANDROID_SDK_ROOT})
         file(GLOB _ndk_dirs "$ENV{ANDROID_SDK_ROOT}/ndk/*")
-        list(SORT _ndk_dirs ORDER DESCENDING)
-        list(GET _ndk_dirs 0 ANDROID_NDK)
+        if(_ndk_dirs)
+            list(SORT _ndk_dirs ORDER DESCENDING)
+            list(GET _ndk_dirs 0 ANDROID_NDK)
+        endif()
     endif()
 endif()
 
 if(NOT EXISTS "${ANDROID_NDK}")
     message(FATAL_ERROR
-        "Android NDK not found. Set ANDROID_NDK, ANDROID_HOME, or ANDROID_SDK_ROOT.\n"
-        "Install via: sdkmanager --install 'ndk;26.1.10909125'")
+        "Android NDK not found. Set ANDROID_NDK, ANDROID_HOME, or ANDROID_SDK_ROOT.")
 endif()
 
-# Canonical NDK version for this project (for docs/reference; not enforced):
-#   NDK 26.1.10909125 (r26b) — matches Gradle `ndkVersion` and the CI workflow.
+# Defaults MUST be set before chain-loading android.toolchain.cmake.
+if(NOT DEFINED ANDROID_ABI)
+    set(ANDROID_ABI "arm64-v8a")
+endif()
+if(NOT DEFINED ANDROID_PLATFORM)
+    set(ANDROID_PLATFORM "android-29")
+endif()
+if(NOT DEFINED ANDROID_STL)
+    # Multiple C++ shared libraries (libmain, librexruntime, librexgpu-*,
+    # libliberty_install) require a single shared libc++_shared.so.
+    set(ANDROID_STL "c++_shared")
+endif()
 
 message(STATUS "Using Android NDK: ${ANDROID_NDK}")
 
 # Chain-load the real NDK toolchain
 include("${ANDROID_NDK}/build/cmake/android.toolchain.cmake")
-
-# Defaults
-if(NOT DEFINED ANDROID_ABI)
-    set(ANDROID_ABI "arm64-v8a")
-endif()
-if(NOT DEFINED ANDROID_PLATFORM)
-    set(ANDROID_PLATFORM "android-26")
-endif()
-if(NOT DEFINED ANDROID_STL)
-    # c++_static: LibertyRecomp ships as a single native library (libLibertyRecomp.so).
-    # With only one .so there is no risk of duplicated STL instances across libraries,
-    # and static linking keeps APK packaging simpler. Matches Gradle build.gradle.kts.
-    set(ANDROID_STL "c++_static")
-endif()
-
-# Force Vulkan on Android
-set(LIBERTY_RECOMP_VULKAN ON CACHE BOOL "Use Vulkan renderer" FORCE)
-set(LIBERTY_RECOMP_D3D12 OFF CACHE BOOL "" FORCE)
-set(LIBERTY_RECOMP_METAL OFF CACHE BOOL "" FORCE)
-
-# No installer wizard on Android
-set(LIBERTY_RECOMP_EMBEDDED_ASSETS ON CACHE BOOL "Package assets at build time (no installer UI)" FORCE)

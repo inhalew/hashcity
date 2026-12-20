@@ -14,35 +14,40 @@
 
 bool elf_soname_patch(const char *libPath, int targetFd, const char *sonamePatch) {
     struct stat libStat{};
-    if (stat(libPath, &libStat))
+    if (stat(libPath, &libStat) || libStat.st_size <= 0)
         return false;
 
     if (ftruncate(targetFd, libStat.st_size) == -1)
         return false;
 
     // Map the memory so we can read our elf into it
-    auto mappedLib{reinterpret_cast<uint8_t *>(mmap(nullptr, libStat.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, targetFd, 0))};
-    if (!mappedLib)
+    void *mappedRaw = mmap(nullptr, libStat.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, targetFd, 0);
+    if (mappedRaw == MAP_FAILED)
         return false;
+    auto mappedLib{reinterpret_cast<uint8_t *>(mappedRaw)};
 
     int libFd{open(libPath, O_RDONLY)};
-    if (libFd == false)
+    if (libFd < 0) {
+        munmap(mappedRaw, libStat.st_size);
         return false;
+    }
 
     // Read lib elf into target file
-    if (read(libFd, mappedLib, libStat.st_size) != libStat.st_size)
-        return false;
-
-    // No longer needed
+    ssize_t bytesRead = read(libFd, mappedLib, libStat.st_size);
     close(libFd);
+    if (bytesRead != libStat.st_size) {
+        munmap(mappedRaw, libStat.st_size);
+        return false;
+    }
 
+    bool patched = false;
     auto eHdr{reinterpret_cast<ElfW(Ehdr) *>(mappedLib)};
     auto sHdrEntries{reinterpret_cast<ElfW(Shdr) *>(mappedLib + eHdr->e_shoff)};
 
     // Iterate over section headers to find the .dynamic section
-    for (ElfW(Half) i{}; i < eHdr->e_shnum; i++) {
+    for (ElfW(Half) i{}; i < eHdr->e_shnum && !patched; i++) {
         auto &sHdr{sHdrEntries[i]};
-        if (sHdr.sh_type == SHT_DYNAMIC) {
+        if (sHdr.sh_type == SHT_DYNAMIC && sHdr.sh_entsize > 0) {
             auto strTab{reinterpret_cast<char *>(mappedLib + sHdrEntries[sHdr.sh_link].sh_offset)};
             auto dynHdrEntries{reinterpret_cast<ElfW(Dyn) *>(mappedLib + sHdr.sh_offset)};
 
@@ -57,11 +62,13 @@ bool elf_soname_patch(const char *libPath, int targetFd, const char *sonamePatch
                     for (; soname[charIdx] != 0 && sonamePatch[charIdx] != 0; charIdx++)
                         soname[charIdx] = sonamePatch[charIdx];
 
-                    return true;
+                    patched = true;
+                    break;
                 }
             }
         }
     }
 
-    return false;
+    munmap(mappedRaw, libStat.st_size);
+    return patched;
 }

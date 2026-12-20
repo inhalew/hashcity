@@ -1,4 +1,4 @@
-package com.libertyrecomp;
+package com.hashcity;
 
 import android.util.Log;
 
@@ -24,7 +24,7 @@ import java.util.Locale;
  */
 final class DebugLog {
 
-    private static final String TAG = "LibertyDebugLog";
+    private static final String TAG = "HashCityDebugLog";
     static final String DIRECTORY = "debug_logs";
     private static final int KEEP = 5;
     /** logcat -r is in kilobytes; with -n 1 at most twice this on disk. */
@@ -48,10 +48,22 @@ final class DebugLog {
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
         File file = new File(dir, "debug-" + stamp + ".log");
         try {
-            new ProcessBuilder("logcat", "-v", "threadtime", "-b", "main,system,crash", "-T", "500",
+            File devNull = new File("/dev/null");
+            Process proc = new ProcessBuilder("logcat", "-v", "threadtime", "-b", "main,system,crash", "-T", "500",
                     "-f", file.getAbsolutePath(), "-r", ROTATE_KB, "-n", "1")
-                    .redirectErrorStream(true)
+                    .redirectInput(devNull)
+                    .redirectOutput(devNull)
+                    .redirectError(devNull)
                     .start();
+            // Reap asynchronously so the child never becomes a zombie if it exits early.
+            Thread reaper = new Thread(() -> {
+                try {
+                    proc.waitFor();
+                } catch (InterruptedException ignored) {
+                }
+            }, "DebugLogReaper");
+            reaper.setDaemon(true);
+            reaper.start();
             Log.i(TAG, "recording the game log to " + file);
             return file;
         } catch (IOException e) {

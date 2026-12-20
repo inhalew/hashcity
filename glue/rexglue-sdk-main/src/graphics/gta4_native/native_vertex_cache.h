@@ -17,8 +17,12 @@
 #include <memory>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <vector>
+#if defined(__ANDROID__)
+#include <pthread.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 namespace rex::graphics::gta4_native {
 
@@ -57,38 +61,58 @@ inline float VertexScore(int cache_position, uint32_t remaining) {
 }
 }  // namespace vertex_cache_detail
 
+struct VertexCacheScratch {
+  std::vector<uint32_t> triangle_offsets;
+  std::vector<uint32_t> adjacency;
+  std::vector<uint32_t> fill;
+  std::vector<uint32_t> remaining;
+  std::vector<int8_t> cache_position;
+  std::vector<float> vertex_score;
+  std::vector<float> triangle_score;
+  std::vector<uint8_t> emitted;
+};
+
 // Reorders `triangle_count` triangles of `indices` into `out` (may not alias).
 // Returns false (out untouched) when the range is too sparse to index densely.
 template <typename Index>
-bool OptimizeTriangleListForVertexCache(const Index* indices, uint32_t triangle_count,
-                                        Index* out) {
+bool OptimizeTriangleListForVertexCache(const Index* indices, uint32_t triangle_count, Index* out,
+                                        VertexCacheScratch& scratch) {
   using namespace vertex_cache_detail;
-  const uint32_t index_count = triangle_count * 3;
-  if (!triangle_count) return false;
+  if (!triangle_count || triangle_count > UINT32_MAX / 3u) return false;
+  const uint32_t index_count = triangle_count * 3u;
   Index minimum = indices[0], maximum = indices[0];
   for (uint32_t i = 1; i < index_count; ++i) {
     minimum = std::min(minimum, indices[i]);
     maximum = std::max(maximum, indices[i]);
   }
-  const uint32_t vertex_count = uint32_t(maximum - minimum) + 1;
-  if (vertex_count > index_count * 4 + 1024) return false;
+  const uint64_t vertex_span = uint64_t(maximum) - uint64_t(minimum) + 1ull;
+  if (vertex_span > uint64_t(index_count) * 4ull + 1024ull) return false;
+  const uint32_t vertex_count = static_cast<uint32_t>(vertex_span);
 
-  std::vector<uint32_t> triangle_offsets(vertex_count + 1, 0);  // CSR adjacency
+  scratch.triangle_offsets.assign(vertex_count + 1, 0);  // CSR adjacency
+  auto& triangle_offsets = scratch.triangle_offsets;
   for (uint32_t i = 0; i < index_count; ++i) ++triangle_offsets[indices[i] - minimum + 1];
   for (uint32_t v = 0; v < vertex_count; ++v) triangle_offsets[v + 1] += triangle_offsets[v];
-  std::vector<uint32_t> adjacency(index_count);
+  scratch.adjacency.resize(index_count);
+  auto& adjacency = scratch.adjacency;
   {
-    std::vector<uint32_t> fill(triangle_offsets.begin(), triangle_offsets.end() - 1);
+    scratch.fill.assign(triangle_offsets.begin(), triangle_offsets.end() - 1);
+    auto& fill = scratch.fill;
     for (uint32_t i = 0; i < index_count; ++i) adjacency[fill[indices[i] - minimum]++] = i / 3;
   }
-  std::vector<uint32_t> remaining(vertex_count);
+  scratch.remaining.resize(vertex_count);
+  auto& remaining = scratch.remaining;
   for (uint32_t v = 0; v < vertex_count; ++v)
     remaining[v] = triangle_offsets[v + 1] - triangle_offsets[v];
-  std::vector<int8_t> cache_position(vertex_count, -1);
-  std::vector<float> vertex_score(vertex_count);
+  scratch.cache_position.assign(vertex_count, -1);
+  auto& cache_position = scratch.cache_position;
+  scratch.vertex_score.resize(vertex_count);
+  auto& vertex_score = scratch.vertex_score;
   for (uint32_t v = 0; v < vertex_count; ++v) vertex_score[v] = VertexScore(-1, remaining[v]);
-  std::vector<float> triangle_score(triangle_count);
-  std::vector<uint8_t> emitted(triangle_count, 0);
+  scratch.triangle_score.resize(triangle_count);
+  auto& triangle_score = scratch.triangle_score;
+  scratch.emitted.assign(triangle_count, 0);
+  auto& emitted = scratch.emitted;
   for (uint32_t t = 0; t < triangle_count; ++t) {
     triangle_score[t] = vertex_score[indices[t * 3] - minimum] +
                         vertex_score[indices[t * 3 + 1] - minimum] +
@@ -220,6 +244,11 @@ class NativeVertexCacheOptimizer {
   NativeVertexCacheOptimizer() { std::thread([this] { Run(); }).detach(); }
 
   void Run() {
+#if defined(__ANDROID__)
+    pthread_setname_np(pthread_self(), "GtaVtxCache");
+    setpriority(PRIO_PROCESS, gettid(), 10);
+#endif
+    VertexCacheScratch scratch;
     for (;;) {
       Job job;
       {
@@ -234,11 +263,20 @@ class NativeVertexCacheOptimizer {
           job.index32
               ? OptimizeTriangleListForVertexCache(
                     reinterpret_cast<const uint32_t*>(job.source.data()), triangles,
-                    reinterpret_cast<uint32_t*>(job.range->indices.data()))
+                    reinterpret_cast<uint32_t*>(job.range->indices.data()), scratch)
               : OptimizeTriangleListForVertexCache(
                     reinterpret_cast<const uint16_t*>(job.source.data()), triangles,
-                    reinterpret_cast<uint16_t*>(job.range->indices.data()));
-      if (!ok) job.range->indices = {};
+                    reinterpret_cast<uint16_t*>(job.range->indices.data()), scratch);
+      if (ok) {
+        const size_t elem_size = job.index32 ? 4 : 2;
+        const size_t written_bytes = size_t(triangles) * 3 * elem_size;
+        if (written_bytes < job.source.size()) {
+          std::memcpy(job.range->indices.data() + written_bytes,
+                      job.source.data() + written_bytes, job.source.size() - written_bytes);
+        }
+      } else {
+        job.range->indices = {};
+      }
       job.range->state.store(ok ? NativeVertexCacheRange::kReady : NativeVertexCacheRange::kUnusable,
                              std::memory_order_release);
     }
@@ -248,20 +286,5 @@ class NativeVertexCacheOptimizer {
   std::condition_variable condition_;
   std::deque<Job> jobs_;
 };
-
-// Post-transform cache misses for a FIFO cache of `cache_size` (diagnostics).
-template <typename Index>
-uint32_t CountVertexCacheMisses(const Index* indices, uint32_t index_count, uint32_t cache_size) {
-  std::vector<Index> fifo;
-  uint32_t misses = 0;
-  for (uint32_t i = 0; i < index_count; ++i) {
-    if (std::find(fifo.begin(), fifo.end(), indices[i]) == fifo.end()) {
-      ++misses;
-      fifo.push_back(indices[i]);
-      if (fifo.size() > cache_size) fifo.erase(fifo.begin());
-    }
-  }
-  return misses;
-}
 
 }  // namespace rex::graphics::gta4_native

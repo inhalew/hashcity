@@ -13,14 +13,16 @@
 #include <string_view>
 #include <vector>
 
+#if !defined(GTA4_BUTTON_PROMPTS_PREBUILD_ONLY)
 #include <SDL3/SDL.h>
+#include <rex/filesystem/devices/host_path_device.h>
+#include <rex/filesystem/vfs.h>
+#include <rex/runtime.h>
+#endif
 
 #include <rex/crypto/sha256.h>
 #include <rex/filesystem.h>
-#include <rex/filesystem/devices/host_path_device.h>
-#include <rex/filesystem/vfs.h>
 #include <rex/logging.h>
-#include <rex/runtime.h>
 
 extern "C" {
 #include <rijndael-alg-fst.h>
@@ -402,6 +404,7 @@ std::string Lowercase(std::string_view value) {
   return result;
 }
 
+#if !defined(GTA4_BUTTON_PROMPTS_PREBUILD_ONLY)
 std::string SelectVariant() {
   SDL_UpdateGamepads();
   int count = 0;
@@ -455,6 +458,7 @@ std::string SelectVariant() {
               variant);
   return variant;
 }
+#endif
 
 std::optional<std::filesystem::path> FindAsset(std::string_view variant) {
   const auto executable_assets = rex::filesystem::GetResourcesFolder() / "button_prompts" / variant / "buttons_360.xtd";
@@ -462,12 +466,14 @@ std::optional<std::filesystem::path> FindAsset(std::string_view variant) {
   if (std::filesystem::is_regular_file(executable_assets, error)) {
     return executable_assets;
   }
+#if !defined(__ANDROID__)
   const auto source_assets =
       std::filesystem::path(GTA4_BUTTON_PROMPT_ASSET_ROOT) / variant / "buttons_360.xtd";
   error.clear();
   if (std::filesystem::is_regular_file(source_assets, error)) {
     return source_assets;
   }
+#endif
   return std::nullopt;
 }
 
@@ -500,6 +506,21 @@ bool VerifyShadow(const std::filesystem::path& path, std::span<const uint8_t> ke
     return false;
   }
   return true;
+}
+
+void CleanupStaleArchives(const std::filesystem::path& prompt_cache,
+                          const std::filesystem::path& keep_destination) {
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(prompt_cache, ec)) {
+    if (ec) break;
+    std::error_code item_ec;
+    if (!entry.is_regular_file(item_ec) || item_ec) continue;
+    const auto name = entry.path().filename().string();
+    if (entry.path().filename() != keep_destination.filename() &&
+        name.starts_with("xbox360-") && name.ends_with(".rpf")) {
+      std::filesystem::remove(entry.path(), item_ec);
+    }
+  }
 }
 
 std::optional<std::filesystem::path> PrepareArchive(const std::filesystem::path& game_data_root,
@@ -540,6 +561,7 @@ std::optional<std::filesystem::path> PrepareArchive(const std::filesystem::path&
   std::string error;
   if (std::filesystem::is_regular_file(destination, fs_error) &&
       VerifyShadow(destination, *key, replacement_hash, error)) {
+    CleanupStaleArchives(prompt_cache, destination);
     REXLOG_INFO("Button prompts: using cached '{}' archive", variant);
     return destination;
   }
@@ -564,10 +586,12 @@ std::optional<std::filesystem::path> PrepareArchive(const std::filesystem::path&
     REXLOG_WARN("Button prompts: could not publish shadow archive: {}", rename_error);
     return std::nullopt;
   }
+  CleanupStaleArchives(prompt_cache, destination);
   REXLOG_INFO("Button prompts: built '{}' shadow archive at '{}'", variant, destination.string());
   return destination;
 }
 
+#if !defined(GTA4_BUTTON_PROMPTS_PREBUILD_ONLY)
 bool MountArchive(rex::Runtime& runtime, const std::filesystem::path& archive) {
   auto* file_system = runtime.file_system();
   auto device =
@@ -585,14 +609,23 @@ bool MountArchive(rex::Runtime& runtime, const std::filesystem::path& archive) {
   REXLOG_INFO("Button prompts: redirected game:/xbox360.rpf to '{}'", archive.string());
   return true;
 }
+#endif
 
 }  // namespace
 
+bool PrebuildForVariant(const std::filesystem::path& game_data_root,
+                        const std::filesystem::path& cache_root,
+                        std::string_view variant) {
+  return PrepareArchive(game_data_root, cache_root, variant).has_value();
+}
+
+#if !defined(GTA4_BUTTON_PROMPTS_PREBUILD_ONLY)
 bool PrepareAndMount(rex::Runtime& runtime, const std::filesystem::path& game_data_root,
                      const std::filesystem::path& cache_root) {
   const std::string variant = SelectVariant();
   auto archive = PrepareArchive(game_data_root, cache_root, variant);
   return archive && MountArchive(runtime, *archive);
 }
+#endif
 
 }  // namespace gta4::button_prompts

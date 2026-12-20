@@ -79,7 +79,7 @@ alive=$(adbs shell pidof "$GAME_PROC" | tr -d '\r')
 crashes=$(grep -cE "Fatal signal|SIGSEGV|SIGABRT|backtrace:" "$OUT/log.txt")
 guards=$(grep -c "stale-object-guard:" "$OUT/log.txt")
 rejected=$(grep -cE "rejected worker command|snapshot failed|gta4-native.*(error|failed)" "$OUT/log.txt")
-errors=$(grep -E " E (LibertyRecomp|rex)" "$OUT/log.txt" | wc -l)
+errors=$(grep -E " E (HashCity|rex)" "$OUT/log.txt" | wc -l)
 [ "$crashes" = 0 ] || reasons+=("$crashes crash lines")
 [ "$rejected" = 0 ] || reasons+=("$rejected renderer rejections")
 if [ "$SAFE" = 1 ] && ! grep -q "SAFE MODE" "$OUT/log.txt"; then

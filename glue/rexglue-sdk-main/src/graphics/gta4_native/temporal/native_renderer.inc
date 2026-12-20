@@ -8,11 +8,14 @@ bool Gta4NativeGraphicsSystem::EnsureTemporalAssets() {
   if (!device || device->properties().maxColorAttachments < 7 || !device->properties().independentBlend ||
       !device->properties().shaderStorageImageExtendedFormats) return false;
   std::string error;
+#if REX_PLATFORM_ANDROID
+  const auto path = rex::filesystem::GetResourcesFolder() / "shaders" / "vulkan-temporal.bin";
+#elif REX_PLATFORM_MAC
   const auto executable_folder = rex::filesystem::GetExecutableFolder();
-#if REX_PLATFORM_MAC
   const auto path = executable_folder.parent_path() / "Resources" / "shaders" /
                     "vulkan-temporal.bin";
 #else
+  const auto executable_folder = rex::filesystem::GetExecutableFolder();
   const auto path = executable_folder / "shaders" / "vulkan-temporal.bin";
 #endif
   if (!temporal_shader_archive_.Load(path, error) ||
@@ -35,16 +38,24 @@ uint32_t Gta4NativeGraphicsSystem::QueryTemporalCapabilities() {
   const temporal::Configuration probe{{128, 128}, {128, 128}, temporal::Quality::kNative, true, false, false};
   temporal::VulkanScene scene_probe;
   if (!scene_probe.Initialize(device) || !scene_probe.Configure(probe)) {
+    REXLOG_WARN("gta4-native-temporal: scene probe failed: {}", scene_probe.error());
     scene_probe.Shutdown(); return 0;
   }
   scene_probe.Shutdown();
   const auto resolver = device->vulkan_instance()->functions().vkGetDeviceProcAddr;
   temporal::FsrUpscalerVulkan fsr_probe;
-  if (temporal::FsrSupportsDevice(*device) &&
-      fsr_probe.Initialize(device->physical_device(), device->device(), resolver) &&
-      fsr_probe.Configure(probe) &&
-      fsr_upscaler_.Initialize(device->physical_device(), device->device(), resolver))
+  std::string fsr_reason;
+  if (!temporal::FsrSupportsDevice(*device, &fsr_reason)) {
+    REXLOG_WARN("gta4-native-temporal: fsr unsupported: {}", fsr_reason);
+  } else if (!fsr_probe.Initialize(device->physical_device(), device->device(), resolver)) {
+    REXLOG_WARN("gta4-native-temporal: fsr probe init failed: {}", fsr_probe.last_error());
+  } else if (!fsr_probe.Configure(probe)) {
+    REXLOG_WARN("gta4-native-temporal: fsr probe configure failed: {}", fsr_probe.last_error());
+  } else if (!fsr_upscaler_.Initialize(device->physical_device(), device->device(), resolver)) {
+    REXLOG_WARN("gta4-native-temporal: fsr upscaler init failed: {}", fsr_upscaler_.last_error());
+  } else {
     temporal_capabilities_ |= kCapabilityFsr3Upscaling;
+  }
   if (dlss_upscaler_.Initialize(*device)) temporal_capabilities_ |= kCapabilityDlssUpscaling;
   if (temporal_capabilities_ & (kCapabilityFsr3Upscaling | kCapabilityDlssUpscaling)) {
     temporal_capabilities_ |= kCapabilityTemporalInputs;

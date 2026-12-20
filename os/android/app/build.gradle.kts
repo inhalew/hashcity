@@ -17,17 +17,16 @@ val sdlJavaDir = rootProject.file(
     "../../glue/rexglue-sdk-main/thirdparty/sdl3/android-project/app/src/main/java")
 
 android {
-    namespace   = "com.libertyrecomp"
-    compileSdk  = 35
-    ndkVersion  = "29.0.14206865"
+    namespace   = "com.hashcity"
+    compileSdk  = 36
 
     defaultConfig {
-        applicationId = "com.libertyrecomp"
-        // 28: ASharedMemory (26) for guest memory and AAudio (27) for audio.
+        applicationId = "com.hashcity"
+        // 29: native ELF TLS (-fno-emulated-tls), ASharedMemory, AAudio.
         minSdk        = 29
         targetSdk     = 35
-        versionCode   = 18
-        versionName   = "0.5.9.3"
+        versionCode   = 19
+        versionName   = "0.6.0-hashcity"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -68,4 +67,8 @@ android {
         checkReleaseBuilds = false
         abortOnError = false
     }
+}
+
+base {
+    archivesName.set("hashcity")
 }

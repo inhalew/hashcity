@@ -45,7 +45,7 @@
 // 16 (~85 ms) was lower still but stuttered briefly with the game's frame
 // hitches, on the Retroid Pocket 5 and on a Snapdragon 8 Elite phone.
 REXCVAR_DEFINE_INT32(
-    audio_maxqframes, REX_PLATFORM_ANDROID ? 32 : 64, "Audio",
+    audio_maxqframes, REX_PLATFORM_ANDROID ? 40 : 64, "Audio",
     "Maximum buffered guest audio blocks (range 1-64). The backend selects the initial depth.");
 
 // As with normal Microsoft, there are like twelve different ways to access
@@ -89,9 +89,7 @@ AudioSystem::AudioSystem(runtime::FunctionDispatcher* function_dispatcher)
 }
 
 AudioSystem::~AudioSystem() {
-  if (xma_decoder_) {
-    xma_decoder_->Shutdown();
-  }
+  Shutdown();
   handoff::Shutdown();
 }
 
@@ -129,7 +127,7 @@ void AudioSystem::WorkerThreadMain() {
   // -16 is Android's ANDROID_PRIORITY_AUDIO, which apps may request.
   {
     const int result = setpriority(PRIO_PROCESS, gettid(), -16);
-    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "audio-priority %s tid=%d result=%d errno=%d",
+    __android_log_print(ANDROID_LOG_WARN, "HashCity", "audio-priority %s tid=%d result=%d errno=%d",
                         "audio_system.cpp", int(gettid()), result, result ? errno : 0);
   }
 #endif
@@ -257,21 +255,21 @@ int AudioSystem::FindFreeClient() {
 void AudioSystem::Initialize() {}
 
 void AudioSystem::Shutdown() {
-  if (!worker_running_) {
-    return;
-  }
-
   // Shut down XMA decoder first - its worker can stall in FFmpeg
   if (xma_decoder_) {
     xma_decoder_->Shutdown();
   }
 
   worker_running_ = false;
-  shutdown_event_->Set();
+  if (shutdown_event_) {
+    shutdown_event_->Set();
+  }
+  if (resume_event_) {
+    resume_event_->Set();
+  }
   if (worker_thread_) {
     // The worker may be stuck inside a guest callback that is itself blocked
     // on guest objects (e.g. KeWaitForMultipleObjects).
-    // Terminate the thread to break the deadlock.
     worker_thread_->Terminate(0);
     worker_thread_.reset();
   }
@@ -280,17 +278,28 @@ void AudioSystem::Shutdown() {
   // Move the strong references out so backend shutdown never runs under the
   // global client-table lock.
   std::array<std::shared_ptr<AudioDriver>, kMaximumClientCount> drivers;
-  for (size_t i = 0; i < kMaximumClientCount; i++) {
-    if (clients_[i].in_use) {
-      drivers[i] = std::move(clients_[i].driver);
-      if (clients_[i].wrapped_callback_arg) {
-        memory()->SystemHeapFree(clients_[i].wrapped_callback_arg);
+  std::array<std::shared_ptr<ClientDispatchState>, kMaximumClientCount> dispatches;
+  std::array<uint32_t, kMaximumClientCount> wrapped_args{};
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    for (size_t i = 0; i < kMaximumClientCount; i++) {
+      if (clients_[i].in_use) {
+        drivers[i] = std::move(clients_[i].driver);
+        dispatches[i] = std::move(clients_[i].dispatch);
+        wrapped_args[i] = clients_[i].wrapped_callback_arg;
+        clients_[i] = {};
       }
-      clients_[i] = {};
     }
   }
-  for (auto& driver : drivers) {
-    driver.reset();
+  for (size_t i = 0; i < kMaximumClientCount; i++) {
+    if (dispatches[i]) {
+      std::unique_lock dispatch_lock(dispatches[i]->mutex);
+      dispatches[i]->accepting = false;
+    }
+    if (wrapped_args[i]) {
+      memory()->SystemHeapFree(wrapped_args[i]);
+    }
+    drivers[i].reset();
   }
 }
 
@@ -301,7 +310,9 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   auto global_lock = global_critical_region_.Acquire();
 
   auto index = FindFreeClient();
-  assert_true(index >= 0);
+  if (index < 0) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
   REXAPU_DEBUG("AudioSystem::RegisterClient: using client index={} queued_frames={}", index,
                queued_frames_);
 

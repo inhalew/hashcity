@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(liberty_driver_proxy LANGUAGES C CXX)
+project(hashcity_driver_proxy LANGUAGES C CXX)
 
 if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
   message(FATAL_ERROR "This proxy supports Android arm64-v8a only")

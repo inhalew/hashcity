@@ -185,17 +185,32 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
               GraphicsSystem* system;
               AChoreographer* choreographer;
               int64_t guest_interval_ns;
-              int64_t last_vblank_ns = 0;
+              int64_t last_callback_ns_local = 0;
+              int64_t phase_ns = 0;
               std::atomic<int64_t> last_callback_ns{0};
             };
             static void (*const kCallback)(long, void*) = [](long frame_time_ns, void* data) {
               auto* state = static_cast<DisplayVsync*>(data);
-              // Keep the guest rate on faster panels: skip callbacks that come
-              // well inside one guest interval.
-              if (!state->last_vblank_ns ||
-                  frame_time_ns - state->last_vblank_ns >= state->guest_interval_ns * 3 / 4) {
-                state->last_vblank_ns = frame_time_ns;
+              // Phase-accumulated guest vblank cadence: keeps exact 60 Hz average
+              // across 60/90/120/144 Hz panels instead of halving 90 Hz to 45 Hz.
+              if (!state->last_callback_ns_local) {
+                state->last_callback_ns_local = frame_time_ns;
+                state->phase_ns = 0;
                 state->system->MarkVblank();
+              } else {
+                const int64_t delta_ns =
+                    std::clamp<int64_t>(frame_time_ns - state->last_callback_ns_local, 0,
+                                        state->guest_interval_ns * 4);
+                state->last_callback_ns_local = frame_time_ns;
+                state->phase_ns += delta_ns;
+                // Trigger slightly ahead of full interval (-1 ms) so discrete
+                // 11.1 ms / 8.33 ms display ticks align with 16.67 ms cadence.
+                const int64_t threshold_ns = std::max<int64_t>(1, state->guest_interval_ns - 1'000'000);
+                if (state->phase_ns >= threshold_ns) {
+                  state->phase_ns -= state->guest_interval_ns;
+                  if (state->phase_ns < 0) state->phase_ns = 0;
+                  state->system->MarkVblank();
+                }
               }
               state->last_callback_ns.store(frame_time_ns, std::memory_order_relaxed);
               AChoreographer_postFrameCallback(state->choreographer, kCallback, data);

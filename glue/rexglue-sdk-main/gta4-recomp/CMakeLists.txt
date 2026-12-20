@@ -29,6 +29,7 @@ set(GTA4_APP_SOURCES
     src/gta4_motion_bridge.cpp
     src/gta4_motion_hooks.cpp
     src/gta4_motion_vehicle_hooks.cpp
+    src/gta4_fps_fixes.cpp
     src/gta4_audio_lifetime_trace.cpp
     src/gta4_audio_ramped_mix.cpp
     src/gta4_lzx_hooks.cpp
@@ -361,7 +362,11 @@ elseif(ANDROID)
         log
     )
 
-    rexglue_configure_target(LibertyRecomp GPU_PLUGINS xenos gta4-native)
+    if(REXGLUE_BUILD_XENOS_GPU)
+        rexglue_configure_target(LibertyRecomp GPU_PLUGINS xenos gta4-native)
+    else()
+        rexglue_configure_target(LibertyRecomp GPU_PLUGINS gta4-native)
+    endif()
 
     set_target_properties(LibertyRecomp PROPERTIES OUTPUT_NAME "main")
     # SDL resolves SDL_main with dlsym after dlopen; Android 15 devices need
@@ -370,6 +375,10 @@ elseif(ANDROID)
         "-Wl,-z,max-page-size=16384"
         "-Wl,--export-dynamic-symbol=SDL_main"
         "-Wl,--export-dynamic-symbol=JNI_OnLoad"
+        "-Wl,--export-dynamic-symbol=liberty_android_report_frame_ns"
+        "-Wl,--export-dynamic-symbol=Java_com_hashcity_HashCityActivity_nativeTrimArchiveCache"
+        "-Wl,--export-dynamic-symbol=Java_com_hashcity_HashCityActivity_nativeFlushBenchmarkReport"
+        "-Wl,--export-dynamic-symbol=Java_com_hashcity_HashCityActivity_nativeSetAudioMuted"
         # Bind calls between the ~24k recompiled game functions directly
         # instead of through this library's own PLT (nothing interposes them).
         "-Wl,-Bsymbolic-functions"
@@ -389,21 +398,28 @@ elseif(ANDROID)
     endif()
     # -O3 for the recompiled game (nfsmw-android builds its game code so).
     target_compile_options(LibertyRecomp PRIVATE $<$<CONFIG:RELWITHDEBINFO>:-O3>)
+    if(NOT LIBERTY_THINLTO_JOBS)
+        set(LIBERTY_THINLTO_JOBS 2)
+    endif()
     option(LIBERTY_ANDROID_THINLTO "ThinLTO for libmain on Android" ON)
     if(LIBERTY_ANDROID_THINLTO)
         target_compile_options(LibertyRecomp PRIVATE -flto=thin)
-        target_link_options(LibertyRecomp PRIVATE -flto=thin "-Wl,--thinlto-jobs=8"
+        target_link_options(LibertyRecomp PRIVATE -flto=thin
+            "-Wl,--thinlto-jobs=${LIBERTY_THINLTO_JOBS}"
             "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache")
     endif()
     # Profile-guided optimization: "generate" builds the recording libmain
-    # (counters written to files/pgo every minute); a path to a merged
+    # (counters written to files/pgo every 30s); a path to a merged
     # .profdata builds the optimized one. Empty: off.
     set(LIBERTY_ANDROID_PGO "" CACHE STRING "Android libmain PGO: generate | <file.profdata>")
-    target_sources(LibertyRecomp PRIVATE src/android/android_pgo_dump.cpp
+    target_sources(LibertyRecomp PRIVATE
         src/android/android_frame_wait_hook.cpp
+        src/android/android_native_hot_hooks.cpp
         src/android/android_stale_object_guard.cpp
-        src/android/android_thread_pinning.cpp
         src/android/android_power.cpp)
+    if(LIBERTY_ANDROID_PGO STREQUAL "generate")
+        target_sources(LibertyRecomp PRIVATE src/android/android_pgo_dump.cpp)
+    endif()
     # The launcher's installer: the same source inspection and installation
     # code as the in-game installer dialog, without the rest of the title, so
     # the launcher process can install the game before it ever starts.
@@ -411,6 +427,7 @@ elseif(ANDROID)
         src/install/gta4_installer.cpp
         src/install/gta4_rpf_extractor.cpp
         src/install/gta4_source_inspector.cpp
+        src/rpf_button_prompts.cpp
         src/android/android_install_jni.cpp
         "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/crypto/rijndael-alg-fst.c"
     )
@@ -421,6 +438,8 @@ elseif(ANDROID)
     target_compile_definitions(liberty_install PRIVATE
         GTA4_RECOMP_ASSET_XEX="${CMAKE_CURRENT_SOURCE_DIR}/assets/default_v8.xex"
         GTA4_RPF_AES_KEY_SOURCE="${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecompLib/aes_key.bin"
+        GTA4_BUTTON_PROMPTS_PREBUILD_ONLY=1
+        GTA4_BUTTON_PROMPT_ASSET_ROOT="${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecompLib/private/button_prompts"
     )
     target_link_libraries(liberty_install PRIVATE rex::runtime xxHash::xxhash z log)
     target_link_options(liberty_install PRIVATE "-Wl,-z,max-page-size=16384")

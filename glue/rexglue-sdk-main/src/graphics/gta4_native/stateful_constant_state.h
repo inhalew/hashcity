@@ -76,14 +76,18 @@ inline bool CaptureConstantPayloadDelta(std::span<const uint8_t> source,
   if (!bytes_per_element) {
     return false;
   }
-  // One allocation per vector: payload growth by insert reallocated several
-  // times per draw on the producer thread.
+  const uint8_t* src_data = source.data();
+  const size_t src_size = source.size();
   {
     uint64_t total = 0;
-    for (const DirtyElementRange& dirty : dirty_ranges.ranges) total += uint64_t(dirty.count) * bytes_per_element;
-    if (total <= source.size()) result.payload.reserve(size_t(total));
+    for (const DirtyElementRange& dirty : dirty_ranges.ranges) {
+      total += uint64_t(dirty.count) * bytes_per_element;
+    }
+    if (total <= src_size) result.payload.reserve(size_t(total));
     result.ranges.reserve(dirty_ranges.ranges.size());
   }
+  size_t previous_end = 0;
+  bool first = true;
   for (const DirtyElementRange& dirty : dirty_ranges.ranges) {
     if (!dirty.count || dirty.first > std::numeric_limits<uint32_t>::max() / bytes_per_element ||
         dirty.count > std::numeric_limits<uint32_t>::max() / bytes_per_element) {
@@ -92,11 +96,14 @@ inline bool CaptureConstantPayloadDelta(std::span<const uint8_t> source,
     }
     const uint32_t destination_offset = dirty.first * bytes_per_element;
     const uint32_t byte_count = dirty.count * bytes_per_element;
-    if (destination_offset > source.size() || byte_count > source.size() - destination_offset ||
-        result.payload.size() > std::numeric_limits<uint32_t>::max() - byte_count) {
+    if (destination_offset > src_size || byte_count > src_size - destination_offset ||
+        result.payload.size() > std::numeric_limits<uint32_t>::max() - byte_count ||
+        (!first && destination_offset < previous_end)) {
       result = {};
       return false;
     }
+    previous_end = size_t(destination_offset) + byte_count;
+    first = false;
     const uint32_t payload_offset = static_cast<uint32_t>(result.payload.size());
     const bool coalesce =
         !result.ranges.empty() &&
@@ -113,10 +120,10 @@ inline bool CaptureConstantPayloadDelta(std::span<const uint8_t> source,
     } else {
       result.ranges.push_back({destination_offset, payload_offset, byte_count});
     }
-    result.payload.insert(result.payload.end(), source.begin() + destination_offset,
-                          source.begin() + destination_offset + byte_count);
+    result.payload.insert(result.payload.end(), src_data + destination_offset,
+                          src_data + destination_offset + byte_count);
   }
-  return ValidateConstantPayloadDelta(result, source.size());
+  return true;
 }
 
 inline bool CaptureCompleteConstantSnapshot(std::span<const uint8_t> source,
@@ -125,10 +132,11 @@ inline bool CaptureCompleteConstantSnapshot(std::span<const uint8_t> source,
     result = {};
     return false;
   }
-  result.ranges = {{0, 0, static_cast<uint32_t>(source.size())}};
-  result.payload.assign(source.begin(), source.end());
+  result.ranges.clear();
+  result.ranges.push_back({0, 0, static_cast<uint32_t>(source.size())});
+  result.payload.assign(source.data(), source.data() + source.size());
   result.complete_snapshot = true;
-  return ValidateConstantPayloadDelta(result, source.size(), true);
+  return true;
 }
 
 struct ConstantStateVersion {
@@ -200,7 +208,7 @@ class ConstantSnapshotPool {
     if (buffer) {
       std::memcpy(buffer->data(), source.data(), copy_bytes);
     } else if (copy_bytes == source.size()) {
-      buffer = new std::vector<uint8_t>(source);
+      buffer = new std::vector<uint8_t>(source.data(), source.data() + source.size());
     } else {
       buffer = new std::vector<uint8_t>(source.size());
       std::memcpy(buffer->data(), source.data(), copy_bytes);
@@ -209,23 +217,35 @@ class ConstantSnapshotPool {
         buffer,
         [](const std::vector<uint8_t>* bytes) {
           auto* owned = const_cast<std::vector<uint8_t>*>(bytes);
-          std::lock_guard lock(mutex());
-          auto& list = free_list(owned->size());
-          if (list.size() < 8192) list.push_back(owned);
+          auto& state = State();
+          std::lock_guard lock(state.mutex);
+          auto& list = state.FreeList(owned->size());
+          if (list.size() < 2048) list.push_back(owned);
           else delete owned;
         },
         std::pmr::polymorphic_allocator<std::byte>(&ConstantVersionResource()));
   }
 
  private:
-  static std::mutex& mutex() { static std::mutex instance; return instance; }
-  // One list per bank size (vertex, pixel and the rare others).
+  struct PoolState {
+    std::mutex mutex;
+    std::vector<std::pair<size_t, std::vector<std::vector<uint8_t>*>>> lists;
+    std::vector<std::vector<uint8_t>*>& FreeList(size_t size) {
+      for (auto& [list_size, list] : lists)
+        if (list_size == size) return list;
+      lists.emplace_back(size, std::vector<std::vector<uint8_t>*>{});
+      return lists.back().second;
+    }
+  };
+  // Intentionally leaked singleton matching ConstantVersionResource() so
+  // late shared_ptr deleters never lock a destroyed mutex at process exit.
+  static PoolState& State() {
+    static auto* instance = new PoolState();
+    return *instance;
+  }
+  static std::mutex& mutex() { return State().mutex; }
   static std::vector<std::vector<uint8_t>*>& free_list(size_t size) {
-    static std::vector<std::pair<size_t, std::vector<std::vector<uint8_t>*>>> lists;
-    for (auto& [list_size, list] : lists)
-      if (list_size == size) return list;
-    lists.emplace_back(size, std::vector<std::vector<uint8_t>*>{});
-    return lists.back().second;
+    return State().FreeList(size);
   }
 };
 
@@ -314,6 +334,8 @@ class AuthoritativeConstantState {
 
     ConstantPayloadDelta changed_delta;
     changed_delta.complete_snapshot = !initialized_;
+    changed_delta.ranges.reserve(delta.ranges.size());
+    changed_delta.payload.reserve(delta.payload.size());
     for (const ConstantDeltaRange& range : delta.ranges) {
       const uint8_t* source = delta.payload.data() + range.payload_offset;
       uint8_t* destination = canonical_.data() + range.destination_offset;

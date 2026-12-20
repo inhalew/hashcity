@@ -49,6 +49,8 @@ class GTA4App final : public rex::ReXApp {
   bool RequiresSynchronizedInitialThreadResume() const override;
   void OnShutdown() override;
   bool OnWindowCloseRequested() override;
+  void OnWindowMinimized() override;
+  void OnWindowFocusChanged(bool focused) override;
   void QueueAchievementUpload(uint32_t achievement_id);
   void AchievementSyncWorkerMain();
   void TitleProfileSyncWorkerMain();
@@ -58,8 +60,23 @@ class GTA4App final : public rex::ReXApp {
 
   void OnConfigurePaths(rex::PathConfig& paths) override {
     std::error_code error;
-    const auto default_user_root = rex::filesystem::GetUserFolder() / std::string(GetName());
-    const auto liberty_root = rex::filesystem::GetUserFolder() / "LibertyRecomp";
+    const auto user_folder = rex::filesystem::GetUserFolder();
+    const auto default_user_root = user_folder / std::string(GetName());
+    std::filesystem::path liberty_root;
+    if (const char* env_app_dir = std::getenv("HASHCITY_APP_DIR");
+        env_app_dir && env_app_dir[0]) {
+      liberty_root = std::filesystem::path(env_app_dir);
+    } else {
+      const auto hashcity_root = user_folder / "HashCity";
+      const auto legacy_root = user_folder / "LibertyRecomp";
+      if (std::filesystem::is_directory(hashcity_root / "game", error)) {
+        liberty_root = hashcity_root;
+      } else if (std::filesystem::is_directory(legacy_root / "game", error)) {
+        liberty_root = legacy_root;
+      } else {
+        liberty_root = hashcity_root;
+      }
+    }
     liberty_root_ = liberty_root;
     const bool uses_default_user_root = paths.user_data_root == default_user_root;
     const bool uses_default_cache_root = paths.cache_root == default_user_root / "cache";

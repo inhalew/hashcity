@@ -29,6 +29,10 @@ function(liberty_require_dependency_sources repository_root)
     if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         list(APPEND required thirdparty/MoltenVK/MoltenVK/README.md
             thirdparty/MoltenVK/SPIRV-Cross/CMakeLists.txt)
+    elseif(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android" OR
+           LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "android" OR DEFINED ANDROID_ABI)
+        list(APPEND required tools/XenosRecomp/CMakeLists.txt
+            tools/XenosRecomp/thirdparty/zstd/build/cmake/CMakeLists.txt)
     else()
         list(APPEND required tools/XenosRecomp/CMakeLists.txt
             tools/XenosRecomp/thirdparty/fmt/CMakeLists.txt

@@ -7,9 +7,14 @@ set -euo pipefail
 SECS="${1:-10}"
 PID=$(adbs shell pidof "$GAME_PROC" | tr -d '\r')
 [ -n "$PID" ] || { echo "game not running"; exit 1; }
-LAYER=$(adbs shell dumpsys SurfaceFlinger --list | tr -d '\r' | grep -E "^SurfaceView\[$PKG/.*\(BLAST\)" | head -1)
+_sf_list="$(adbs shell dumpsys SurfaceFlinger --list | tr -d '\r')"
+LAYER=$(printf '%s\n' "$_sf_list" | sed -n "s/^RequestedLayerState{\([^[:space:]]* SurfaceView\[$PKG\/[^[:space:]]*(BLAST)#[0-9]*\).*/\1/p" | head -1)
+if [ -z "$LAYER" ]; then
+  LAYER=$(printf '%s\n' "$_sf_list" | grep -E "^SurfaceView\[$PKG/.*\(BLAST\)" | head -1)
+fi
+[ -n "$LAYER" ] || { echo "game surface not found - is the game in the foreground?"; exit 1; }
 snap() {
-  adbs shell "run-as $PKG sh -c 'for t in /proc/$PID/task/*; do echo \$(basename \$t) \$(cut -d\" \" -f14,15 \$t/stat) \$(cat \$t/comm | tr \" \" _); done'" | tr -d '\r'
+  adbs shell "if run-as $PKG true 2>/dev/null; then run-as $PKG sh -c 'for t in /proc/$PID/task/*; do echo \$(basename \$t) \$(cut -d\" \" -f14,15 \$t/stat) \$(cat \$t/comm | tr \" \" _); done'; else ps -T -p $PID -o tid,time,comm | awk 'NR>1{split(\$2,a,\":\"); t=a[1]*360000+a[2]*6000+a[3]*100; c=\$3; for(i=4;i<=NF;i++) c=c\"_\"\$i; print \$1, t, 0, c}'; fi" | tr -d '\r'
 }
 frames() {
   adbs shell "dumpsys SurfaceFlinger --latency '$LAYER'" | tr -d '\r' | awk 'NF==3 && $2>0 && $2<4611686018427387904 {print $2}'
@@ -21,7 +26,7 @@ snap > "$A"
 for _ in $(seq "$SECS"); do sleep 1; frames >> "$F"; done
 snap > "$B"
 T1=$(date +%s.%N)
-python - "$(winpath "$A")" "$(winpath "$B")" "$(winpath "$F")" "$(python -c "print($T1-$T0)")" <<'PY'
+python3 - "$(winpath "$A")" "$(winpath "$B")" "$(winpath "$F")" "$(python3 -c "print($T1-$T0)")" <<'PY'
 import sys
 def load(p):
     d={}

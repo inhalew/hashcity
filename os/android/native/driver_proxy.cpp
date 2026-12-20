@@ -24,18 +24,21 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInf
 EXPORT VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance, const VkAllocationCallbacks*);
 
 namespace {
-constexpr const char* kTag = "LibertyDriver";
+constexpr const char* kTag = "HashCityDriver";
 constexpr uint32_t kMaxPhysicalDevices = 16;
 std::mutex g_init_mutex;
+std::mutex g_instance_mutex;
 std::atomic<bool> g_ready{false};
 std::atomic<uint32_t> g_game_instances{0};
+std::vector<VkInstance> g_live_instances;
 bool g_attempted = false;
 bool g_custom = false;
 // Identity of physical device 0 under the stock driver, read before a custom
 // one is loaded. Empty when it could not be read.
 std::string g_system_identity;
-void* g_loader = nullptr; // Deliberately retained until process exit.
+void* g_loader = nullptr; // Deliberately retained until process exit once ready.
 PFN_vkGetInstanceProcAddr g_get = nullptr;
+PFN_vkGetDeviceProcAddr g_get_device = nullptr;
 PFN_vkDestroyInstance g_destroy = nullptr;
 std::string g_arguments;
 std::string g_status = "{\"ok\":false,\"error\":\"Driver bridge not initialized\"}";
@@ -150,7 +153,7 @@ bool ProbeSystemIdentity(std::string& identity) {
 
   VkApplicationInfo app{};
   app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-  app.pApplicationName = "Liberty System Driver Probe";
+  app.pApplicationName = "HashCity System Driver Probe";
   app.apiVersion = api;
   VkInstanceCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -296,7 +299,7 @@ bool Probe(std::string& devices, std::string& error) {
   api = ProbeApiVersion(api);
   VkApplicationInfo app{};
   app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-  app.pApplicationName = "Liberty Driver Validation";
+  app.pApplicationName = "HashCity Driver Validation";
   app.apiVersion = api;
   VkInstanceCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -315,7 +318,7 @@ bool Probe(std::string& devices, std::string& error) {
 
 EXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) { return JNI_VERSION_1_6; }
 
-EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
+EXPORT jstring JNICALL Java_com_hashcity_DriverBridge_nativeInit(
     JNIEnv* env, jclass, jstring native_dir_value, jstring driver_dir_value,
     jstring filename_value, jboolean custom_value, jboolean fallback_value) {
   std::lock_guard<std::mutex> lock(g_init_mutex);
@@ -355,8 +358,9 @@ EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
   if (error.empty() && custom) {
     const std::string driver_dir = CanonicalDirectory(driver_dir_arg);
     char file_path[PATH_MAX];
-    if (driver_dir.empty() || driver_dir.rfind("/data/", 0) != 0) {
-      error = "Custom Vulkan driver must be in app-private /data storage";
+    if (driver_dir.empty() ||
+        (driver_dir.rfind("/data/", 0) != 0 && driver_dir.rfind("/mnt/expand/", 0) != 0)) {
+      error = "Custom Vulkan driver must be in app-private storage";
     } else if (filename.empty() || filename.find('/') != std::string::npos ||
                filename == "." || filename == "..") {
       error = "Custom Vulkan driver filename is invalid";
@@ -367,9 +371,7 @@ EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
       error = "Custom driver support libraries are missing; native libraries must be extracted";
     } else {
       // Read the stock driver BEFORE the hook is installed - afterwards there
-      // is no longer an unhooked loader to ask. Not fatal on its own: a Turnip
-      // driver is recognised by its driver ID and needs no baseline, so only a
-      // same-vendor driver is refused for the lack of one.
+      // is no longer an unhooked loader to ask.
       if (!ProbeSystemIdentity(g_system_identity)) {
         g_system_identity.clear();
         __android_log_print(ANDROID_LOG_WARN, kTag,
@@ -390,6 +392,7 @@ EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
   std::string devices;
   if (error.empty()) {
     g_get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(g_loader, "vkGetInstanceProcAddr"));
+    g_get_device = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(g_loader, "vkGetDeviceProcAddr"));
     g_destroy = reinterpret_cast<PFN_vkDestroyInstance>(dlsym(g_loader, "vkDestroyInstance"));
     if (!g_get || !g_destroy || g_get == &vkGetInstanceProcAddr || g_destroy == &vkDestroyInstance) {
       error = "Vulkan loader entrypoints are missing or resolve recursively to the proxy";
@@ -409,13 +412,19 @@ EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
     devices.clear();
     g_custom = false;
     g_get = nullptr;
+    g_get_device = nullptr;
     g_destroy = nullptr;
+    if (g_loader) {
+      dlclose(g_loader);
+      g_loader = nullptr;
+    }
     g_loader = dlopen("/system/lib64/libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!g_loader) {
       const char* detail = dlerror();
       error = std::string("System Vulkan loader could not open: ") + (detail ? detail : "unknown error");
     } else {
       g_get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(g_loader, "vkGetInstanceProcAddr"));
+      g_get_device = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(g_loader, "vkGetDeviceProcAddr"));
       g_destroy = reinterpret_cast<PFN_vkDestroyInstance>(dlsym(g_loader, "vkDestroyInstance"));
       if (!g_get || !g_destroy || g_get == &vkGetInstanceProcAddr || g_destroy == &vkDestroyInstance) {
         error = "Vulkan loader entrypoints are missing or resolve recursively to the proxy";
@@ -426,6 +435,13 @@ EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
     if (!error.empty()) error = fallback_from + "; the system driver failed too: " + error;
   }
   if (!error.empty()) {
+    g_get = nullptr;
+    g_get_device = nullptr;
+    g_destroy = nullptr;
+    if (g_loader) {
+      dlclose(g_loader);
+      g_loader = nullptr;
+    }
     g_status = Failure(error);
   } else {
     g_status = "{\"ok\":true,\"mode\":" + Quote(g_custom ? "turnip" : "system") +
@@ -435,11 +451,6 @@ EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
     g_ready.store(true, std::memory_order_release);
     __android_log_print(ANDROID_LOG_INFO, kTag, "Driver initialized: %s", g_status.c_str());
   }
-  return env->NewStringUTF(g_status.c_str());
-}
-
-EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeStatus(JNIEnv* env, jclass) {
-  std::lock_guard<std::mutex> lock(g_init_mutex);
   return env->NewStringUTF(g_status.c_str());
 }
 
@@ -459,6 +470,10 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(
     return VK_ERROR_INITIALIZATION_FAILED;
   }
   const uint32_t count = g_game_instances.fetch_add(1, std::memory_order_relaxed) + 1;
+  {
+    std::lock_guard<std::mutex> lock(g_instance_mutex);
+    g_live_instances.push_back(*instance);
+  }
   if (count <= 8) __android_log_print(ANDROID_LOG_INFO, kTag,
       "Game Vulkan instance %u verified: mode=%s loader=%s devices=%s", count,
       g_custom ? "turnip" : "system", LoaderPath().c_str(), devices.c_str());
@@ -466,6 +481,11 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(
 }
 
 EXPORT VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) {
+  {
+    std::lock_guard<std::mutex> lock(g_instance_mutex);
+    auto it = std::find(g_live_instances.begin(), g_live_instances.end(), instance);
+    if (it != g_live_instances.end()) g_live_instances.erase(it);
+  }
   if (g_ready.load(std::memory_order_acquire)) g_destroy(instance, allocator);
 }
 
@@ -483,9 +503,8 @@ EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance
 }
 
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name) {
-  if (!g_ready.load(std::memory_order_acquire)) return nullptr;
-  const auto fn = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(g_loader, "vkGetDeviceProcAddr"));
-  return fn ? fn(device, name) : nullptr;
+  if (!g_ready.load(std::memory_order_acquire) || !g_get_device) return nullptr;
+  return g_get_device(device, name);
 }
 
 EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceVersion(uint32_t* version) {
@@ -507,4 +526,82 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_
   if (!g_ready.load(std::memory_order_acquire)) return VK_ERROR_INITIALIZATION_FAILED;
   const auto fn = Get<PFN_vkEnumerateInstanceLayerProperties>(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties");
   return fn ? fn(count, properties) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+template <typename Fn>
+static Fn ResolveInstanceOrLoader(const char* name) {
+  {
+    std::lock_guard<std::mutex> lock(g_instance_mutex);
+    if (!g_live_instances.empty() && g_get) {
+      if (auto fn = reinterpret_cast<Fn>(g_get(g_live_instances.back(), name))) return fn;
+    }
+  }
+  return g_loader ? reinterpret_cast<Fn>(dlsym(g_loader, name)) : nullptr;
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount,
+    VkExtensionProperties* pProperties) {
+  if (!g_ready.load(std::memory_order_acquire)) return VK_ERROR_INITIALIZATION_FAILED;
+  const auto fn = ResolveInstanceOrLoader<PFN_vkEnumerateDeviceExtensionProperties>(
+      "vkEnumerateDeviceExtensionProperties");
+  return fn ? fn(physicalDevice, pLayerName, pPropertyCount, pProperties)
+            : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures* pFeatures) {
+  if (!g_ready.load(std::memory_order_acquire)) return;
+  const auto fn = ResolveInstanceOrLoader<PFN_vkGetPhysicalDeviceFeatures>(
+      "vkGetPhysicalDeviceFeatures");
+  if (fn) fn(physicalDevice, pFeatures);
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures) {
+  if (!g_ready.load(std::memory_order_acquire)) return;
+  auto fn = ResolveInstanceOrLoader<PFN_vkGetPhysicalDeviceFeatures2>(
+      "vkGetPhysicalDeviceFeatures2");
+  if (!fn) {
+    fn = ResolveInstanceOrLoader<PFN_vkGetPhysicalDeviceFeatures2>(
+        "vkGetPhysicalDeviceFeatures2KHR");
+  }
+  if (fn) fn(physicalDevice, pFeatures);
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
+  if (!g_ready.load(std::memory_order_acquire)) return;
+  const auto fn = ResolveInstanceOrLoader<PFN_vkGetPhysicalDeviceMemoryProperties>(
+      "vkGetPhysicalDeviceMemoryProperties");
+  if (fn) fn(physicalDevice, pMemoryProperties);
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
+  if (!g_ready.load(std::memory_order_acquire)) return;
+  const auto fn = ResolveInstanceOrLoader<PFN_vkGetPhysicalDeviceProperties>(
+      "vkGetPhysicalDeviceProperties");
+  if (fn) fn(physicalDevice, pProperties);
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties) {
+  if (!g_ready.load(std::memory_order_acquire)) return;
+  auto fn = ResolveInstanceOrLoader<PFN_vkGetPhysicalDeviceProperties2>(
+      "vkGetPhysicalDeviceProperties2");
+  if (!fn) {
+    fn = ResolveInstanceOrLoader<PFN_vkGetPhysicalDeviceProperties2>(
+        "vkGetPhysicalDeviceProperties2KHR");
+  }
+  if (fn) fn(physicalDevice, pProperties);
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
+    VkDevice device, const VkBufferCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer) {
+  if (!g_ready.load(std::memory_order_acquire)) return VK_ERROR_INITIALIZATION_FAILED;
+  const auto fn = reinterpret_cast<PFN_vkCreateBuffer>(
+      vkGetDeviceProcAddr(device, "vkCreateBuffer"));
+  return fn ? fn(device, pCreateInfo, pAllocator, pBuffer) : VK_ERROR_INITIALIZATION_FAILED;
 }

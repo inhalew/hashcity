@@ -5302,7 +5302,7 @@ extern "C" void sub_82A3B540(PPCContext& ctx, uint8_t* base) {
 
 #if defined(__ANDROID__)
 #include <android/log.h>
-#define SHADOW_TRACE(...)   __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "%s", fmt::format(__VA_ARGS__).c_str())
+#define SHADOW_TRACE(...)   __android_log_print(ANDROID_LOG_WARN, "HashCity", "%s", fmt::format(__VA_ARGS__).c_str())
 #else
 #define SHADOW_TRACE(...) REXLOG_WARN(__VA_ARGS__)
 #endif
@@ -5320,8 +5320,8 @@ constexpr std::array<uint32_t, 6> kShadowTargetGlobals = {0x82C58D48, 0x82C58D44
                                                           0x82C58D60, 0x82C58D58, 0x82C58D54};
 constexpr std::array<const char*, 6> kShadowTargetNames = {"8Bx8B", "4BxB", "5B-depth",
                                                            "5B-color", "B-depth", "B-color"};
-uint32_t g_shadow_trace_value = 0;
-uint32_t g_shadow_trace_start = 0;
+std::atomic<uint32_t> g_shadow_trace_value{0};
+std::atomic<uint32_t> g_shadow_trace_start{0};
 
 int ShadowTargetIndex(uint8_t* base, uint32_t handle, bool texture) {
   if (!handle) return -1;
@@ -5344,19 +5344,18 @@ std::string ShadowTargetFetch(uint8_t* base, uint32_t texture) {
 
 bool ShadowTraceActive(uint8_t* base) {
   const uint32_t frames = REXCVAR_GET(gta4_trace_shadow_targets);
+  if (!frames) {
+    g_shadow_trace_value.store(0, std::memory_order_relaxed);
+    return false;
+  }
   static std::atomic<uint32_t> heartbeat{0};
   if ((heartbeat.fetch_add(1, std::memory_order_relaxed) & 0x3FFF) == 0) {
     SHADOW_TRACE("shadow-trace: heartbeat value={} frame={}", frames,
                  GetNativeLightSubmittedFrame(base));
   }
-  if (!frames) {
-    g_shadow_trace_value = 0;
-    return false;
-  }
   const uint32_t frame = GetNativeLightSubmittedFrame(base);
-  if (g_shadow_trace_value != frames) {
-    g_shadow_trace_value = frames;
-    g_shadow_trace_start = frame;
+  if (g_shadow_trace_value.exchange(frames, std::memory_order_acq_rel) != frames) {
+    g_shadow_trace_start.store(frame, std::memory_order_release);
     for (size_t i = 0; i < kShadowTargetGlobals.size(); ++i) {
       const uint32_t wrapper = LoadU32(base, kShadowTargetGlobals[i]);
       const uint32_t surface = wrapper ? LoadU32(base, wrapper + 64) : 0;
@@ -5369,7 +5368,7 @@ bool ShadowTraceActive(uint8_t* base) {
           d.width, d.height, d.sample_type, texture, ShadowTargetFetch(base, texture));
     }
   }
-  return frame - g_shadow_trace_start < frames;
+  return frame - g_shadow_trace_start.load(std::memory_order_acquire) < frames;
 }
 
 int ShadowBoundTarget(uint8_t* base, uint32_t device, uint32_t* slot = nullptr) {
@@ -5665,6 +5664,10 @@ extern "C" void sub_82A4A600(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+#if defined(__ANDROID__)
+extern "C" void LibertyFast_sub_828E0048(PPCContext& ctx, uint8_t* base);
+#endif
+
 extern "C" void sub_828E0048(PPCContext& ctx, uint8_t* base) {
   const uint32_t resource_owner = ctx.r4.u32;
   const uint32_t logical_font_id =
@@ -5688,7 +5691,11 @@ extern "C" void sub_828E0048(PPCContext& ctx, uint8_t* base) {
 
   // Preserve the complete retail binding path, including the virtual resource
   // accessor that converts the owner into the inner D3D texture handle.
+#if defined(__ANDROID__)
+  LibertyFast_sub_828E0048(ctx, base);
+#else
   __imp__sub_828E0048(ctx, base);
+#endif
 }
 
 extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {

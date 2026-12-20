@@ -56,8 +56,9 @@ struct FPSCRPlatform {
   // RMode
   static constexpr size_t RoundShift = 22;
   static constexpr size_t RoundMaskVal = 3 << RoundShift;
-  // FZ and FZ16
-  static constexpr size_t FlushMask = (1 << 19) | (1 << 24);
+  // FZ (bit 24). Omit FZ16 (bit 19), which is RES0 on ARMv8.0-A without FEAT_FP16
+  // and unused by PowerPC 32/64-bit floating-point execution.
+  static constexpr size_t FlushMask = (1 << 24);
   // Nearest, Zero, -Infinity, -Infinity
   static constexpr size_t GuestToHost[] = {0 << RoundShift, 3 << RoundShift, 1 << RoundShift,
                                            2 << RoundShift};
@@ -75,7 +76,10 @@ struct FPSCRPlatform {
     return csr;
   }
 
-  static inline void setcsr(u32 csr) noexcept { __asm__ __volatile__("msr fpcr, %0" : : "r"(csr)); }
+  static inline void setcsr(u32 csr) noexcept {
+    const u64 val = csr;
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(val));
+  }
 
   static inline void InitHostExceptions(u32& csr) noexcept {
     csr &= ~ExceptionMask;  // Clear enable bits to disable exceptions

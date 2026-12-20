@@ -1,4 +1,4 @@
-package com.libertyrecomp;
+package com.hashcity;
 
 import android.content.Context;
 import android.os.Process;
@@ -45,7 +45,7 @@ final class DriverBridge {
     /** "custom:NAME" loads an AdrenoTools package unpacked in drivers/NAME next to driver.txt. */
     static final String CUSTOM_PREFIX = "custom:";
 
-    private static final String TAG = "LibertyDriver";
+    private static final String TAG = "HashCityDriver";
     private static final String BUNDLE_ASSET = "drivers/turnip-r6.zip";
     private static final String LIBRARY = "libvulkan_freedreno.so";
     private static final String META = "meta.json";
@@ -75,14 +75,20 @@ final class DriverBridge {
             return sStatus;
         }
         String nativeDir = context.getApplicationInfo().nativeLibraryDir;
-        // The bundled Turnip drives only Adreno (KGSL) GPUs. On anything else
-        // (Mali, for example) go straight to the device's own driver instead
-        // of loading one that cannot work. An imported driver is the user's
-        // explicit choice (PanVK drives Mali) and is still tried.
-        if (TURNIP.equals(mode) && !new File("/dev/kgsl-3d0").exists()
-                && !new File("/sys/class/kgsl").exists()) {
-            Log.i(TAG, "no Adreno GPU (no KGSL device), using the system driver instead of " + mode);
-            mode = SYSTEM;
+        // The bundled Turnip drives Adreno 6xx/7xx (KGSL) GPUs. On non-Adreno GPUs
+        // (Mali, Xclipse) or Adreno 8xx (Snapdragon 8 Elite, unsupported by Turnip R6),
+        // go straight to the device's own Vulkan driver instead of failing first.
+        // An imported custom driver is always tried as explicitly chosen by the user.
+        if (TURNIP.equals(mode)) {
+            boolean hasKgsl = new File("/dev/kgsl-3d0").exists()
+                    || new File("/sys/class/kgsl").exists();
+            int adrenoGen = HashCityActivity.detectAdrenoGen(
+                    HashCityActivity.readFirstLine(new File("/sys/class/kgsl/kgsl-3d0/gpu_model")));
+            if (!hasKgsl || adrenoGen >= 8) {
+                Log.i(TAG, "GPU does not use bundled Turnip R6 (kgsl=" + hasKgsl
+                        + ", adrenoGen=" + adrenoGen + "), using system driver");
+                mode = SYSTEM;
+            }
         }
         boolean custom = TURNIP.equals(mode);
         File driverDir = new File(context.getFilesDir(), "drivers");
@@ -100,9 +106,10 @@ final class DriverBridge {
                 custom = true;
             }
         }
-        if (custom && LIBRARY.equals(library)) {
+        if (TURNIP.equals(mode)) {
             try {
                 driverDir = prepareBundle(context);
+                library = LIBRARY;
             } catch (IOException | RuntimeException e) {
                 Log.e(TAG, "Turnip bundle unusable, using the system driver", e);
                 custom = false;
@@ -119,9 +126,11 @@ final class DriverBridge {
         sInitialized = true;
         sStatus = status;
         boolean ok = false;
-        try {
-            ok = new JSONObject(status).optBoolean("ok", false);
-        } catch (JSONException ignored) {
+        if (status != null) {
+            try {
+                ok = new JSONObject(status).optBoolean("ok", false);
+            } catch (JSONException ignored) {
+            }
         }
         if (ok) {
             Log.i(TAG, "driver ready: " + status);
@@ -136,6 +145,9 @@ final class DriverBridge {
      * for the player saying what is missing.
      */
     static String unusableReason(String status) {
+        if (status == null) {
+            return "The Vulkan driver could not be initialized (null status).";
+        }
         JSONObject json;
         try {
             json = new JSONObject(status);
@@ -173,7 +185,7 @@ final class DriverBridge {
         if (name.isEmpty() || name.contains("/") || name.contains("..")) {
             throw new IOException("bad custom driver name: " + name);
         }
-        File source = new File(context.getExternalFilesDir(null), "drivers/" + name);
+        File source = new File(HashCityActivity.resolveDataRoot(context), "drivers/" + name);
         File[] files = source.listFiles();
         if (files == null || files.length == 0) {
             throw new IOException("no custom driver files in " + source);

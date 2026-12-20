@@ -1,4 +1,4 @@
-package com.libertyrecomp;
+package com.hashcity;
 
 import android.Manifest;
 import android.app.Activity;
@@ -28,18 +28,16 @@ import java.io.File;
  */
 final class Installer {
 
-    private static final String TAG = "LibertyInstall";
+    private static final String TAG = "HashCityInstall";
 
     /** A base-game source check: whether it is supported and what was found. */
     static final class Inspection {
         final boolean supported;
         final String summary;
-        final String diagnostics;
 
-        Inspection(boolean supported, String summary, String diagnostics) {
+        Inspection(boolean supported, String summary) {
             this.supported = supported;
             this.summary = summary;
-            this.diagnostics = diagnostics;
         }
     }
 
@@ -47,7 +45,6 @@ final class Installer {
     private static String sLoadError;
 
     /** The running or last installation of this process. */
-    private static Thread sThread;
     private static volatile boolean sRunning;
     private static volatile String sResult;
 
@@ -59,6 +56,7 @@ final class Installer {
                                        String installRoot);
     static native long[] nativeProgress();
     static native void nativeCancel();
+    static native String nativeInspectRpfArchives(String gameRoot, String dlcRoot, String outIndexPath);
 
     /**
      * Loads the native installer and points it at the title resources (the
@@ -68,7 +66,7 @@ final class Installer {
     static synchronized boolean load(Context context) {
         if (sLoaded) return true;
         try {
-            File resources = LibertyActivity.syncResources(context);
+            File resources = HashCityActivity.syncResources(context);
             Os.setenv("REX_RESOURCES_DIR", resources.getAbsolutePath(), true);
             System.loadLibrary("liberty_install");
             sLoaded = true;
@@ -83,9 +81,9 @@ final class Installer {
         return sLoadError;
     }
 
-    /** The folder the game is installed into (files/LibertyRecomp). */
+    /** The folder the game is installed into (HashCity/ or auto-detected LibertyRecomp/). */
     static File installRoot(File dataRoot) {
-        return new File(dataRoot, "LibertyRecomp");
+        return HashCityActivity.resolveAppDir(dataRoot);
     }
 
     /** Null when the installed game can start, otherwise why not. */
@@ -97,10 +95,9 @@ final class Installer {
     static Inspection inspect(String path) {
         try {
             JSONObject json = new JSONObject(nativeInspect(path));
-            return new Inspection(json.optBoolean("supported"), json.optString("summary"),
-                    json.optString("diagnostics"));
+            return new Inspection(json.optBoolean("supported"), json.optString("summary"));
         } catch (Exception e) {
-            return new Inspection(false, "The source could not be checked: " + e.getMessage(), "");
+            return new Inspection(false, "The source could not be checked: " + e.getMessage());
         }
     }
 
@@ -114,7 +111,7 @@ final class Installer {
         File root = installRoot(dataRoot);
         //noinspection ResultOfMethodCallIgnored
         root.mkdirs();
-        sThread = new Thread(() -> {
+        Thread worker = new Thread(() -> {
             String error;
             try {
                 error = nativeInstall(nz(game), nz(update), nz(tlad), nz(tbogt),
@@ -125,7 +122,7 @@ final class Installer {
             sResult = error == null ? "" : error;
             sRunning = false;
         }, "GameInstall");
-        sThread.start();
+        worker.start();
         return true;
     }
 
@@ -158,6 +155,8 @@ final class Installer {
     static boolean hasFileAccess(Context context) {
         if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
         return context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED
+                && context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 == PackageManager.PERMISSION_GRANTED;
     }
 
@@ -172,7 +171,9 @@ final class Installer {
                 activity.startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
             }
         } else {
-            activity.requestPermissions(new String[] {Manifest.permission.READ_EXTERNAL_STORAGE},
+            activity.requestPermissions(new String[] {
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE},
                     requestCode);
         }
     }

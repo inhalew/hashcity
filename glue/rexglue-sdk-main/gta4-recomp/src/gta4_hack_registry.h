@@ -118,8 +118,10 @@ inline constexpr auto kRegistry = std::to_array<Entry>({
     {"gta4_native_depth_bias_slope_scale", Kind::kDiagnostic, "", ""},
     // --- Runtime, threads and power ---
     {"gta4_frame_wait_sleep", Kind::kShortcut, "false", "sleep instead of spin while waiting for a frame slot"},
+    {"gta4_native_hot_hooks", Kind::kShortcut, "false", "native ARM64/NEON hot guest routines"},
+    {"gta4_arm64_constant_ftz", Kind::kShortcut, "false", "keep ARM64 FPCR FTZ enabled"},
+    {"gta4_disable_dof", Kind::kSetting, "", "disable depth-of-field blur while keeping post-processing"},
     {"gta4_extra_frames_in_flight", Kind::kShortcut, "0", "title runs ahead of its two pending frames"},
-    {"gta4_thread_pinning", Kind::kShortcut, "0", "busiest threads pinned to big cores"},
     {"android_pin_hot_threads", Kind::kShortcut, "false", "hot threads pinned"},
     {"kernel_spinlock_spins", Kind::kShortcut, "0", "guest spinlocks spin before yielding"},
     {"android_perf_hint", Kind::kShortcut, "false", "Android performance hint session"},
@@ -129,6 +131,7 @@ inline constexpr auto kRegistry = std::to_array<Entry>({
     {"android_thermal_guard_hot_c", Kind::kSetting, "", "thermal guard start temperature"},
     {"android_thermal_guard_cool_c", Kind::kSetting, "", "thermal guard end temperature"},
     {"android_thermal_log", Kind::kDiagnostic, "", ""},
+    {"android_benchmark_report", Kind::kSetting, "", "write silent session frame-time report on exit"},
     {"gta4_fps_guard", Kind::kGameplay, "0", "environment reflections reduced when frames run long"},
     // --- Gameplay (densities are user settings: safe mode keeps them) ---
     {"gta4_ped_density_scale", Kind::kSetting, "", "pedestrian density"},
@@ -142,10 +145,12 @@ inline constexpr auto kRegistry = std::to_array<Entry>({
     {"gta4_streaming_prefetch_pending_limit", Kind::kSetting, "", "streaming prefetch limit"},
     {"gta4_streaming_preload_max", Kind::kSetting, "", "streaming preload distance (max)"},
     {"gta4_streaming_preload_min", Kind::kSetting, "", "streaming preload distance (min)"},
+    {"gta4_high_fps_fixes", Kind::kGameplay, "false", "high-FPS timing, physics, camera and UI fixes"},
     // --- Guards ---
     {"gta4_stale_object_guard", Kind::kGuard, "", "stale entity pointers skipped instead of crashing"},
     // --- Diagnostics elsewhere ---
     {"vulkan_command_counters", Kind::kDiagnostic, "", ""},
+    {"gta4_native_perf_telemetry", Kind::kDiagnostic, "", ""},
     {"gta4_native_gpu_breadcrumbs", Kind::kDiagnostic, "", ""},
     {"gta4_native_vertex_texture_trace", Kind::kDiagnostic, "", ""},
 });

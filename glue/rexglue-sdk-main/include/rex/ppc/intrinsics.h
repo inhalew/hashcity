@@ -36,7 +36,7 @@ namespace rex::ppc {
 // These tables are used for lvlx/lvrx (load vector left/right) and
 // stvlx/stvrx (store vector left/right) instructions.
 
-inline uint8_t VectorMaskL[] = {
+alignas(16) inline constexpr uint8_t VectorMaskL[] = {
     0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00,
     0xFF, 0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
     0xFF, 0xFF, 0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02,
@@ -55,7 +55,7 @@ inline uint8_t VectorMaskL[] = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,
 };
 
-inline uint8_t VectorMaskR[] = {
+alignas(16) inline constexpr uint8_t VectorMaskR[] = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
@@ -74,7 +74,7 @@ inline uint8_t VectorMaskR[] = {
     0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00, 0xFF,
 };
 
-inline uint8_t VectorShiftTableL[] = {
+alignas(16) inline constexpr uint8_t VectorShiftTableL[] = {
     0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00,
     0x10, 0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
     0x11, 0x10, 0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02,
@@ -93,7 +93,7 @@ inline uint8_t VectorShiftTableL[] = {
     0x1E, 0x1D, 0x1C, 0x1B, 0x1A, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0F,
 };
 
-inline uint8_t VectorShiftTableR[] = {
+alignas(16) inline constexpr uint8_t VectorShiftTableR[] = {
     0x1F, 0x1E, 0x1D, 0x1C, 0x1B, 0x1A, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10,
     0x1E, 0x1D, 0x1C, 0x1B, 0x1A, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0F,
     0x1D, 0x1C, 0x1B, 0x1A, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0F, 0x0E,
@@ -116,35 +116,70 @@ inline uint8_t VectorShiftTableR[] = {
 // SIMD Helper Functions
 //=============================================================================
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+namespace detail {
+template <typename Dst, typename Src>
+inline Dst BitCastVec(const Src& src) noexcept {
+  static_assert(sizeof(Dst) == sizeof(Src));
+  Dst dst;
+  std::memcpy(&dst, &src, sizeof(Dst));
+  return dst;
+}
+}  // namespace detail
+#endif
+
 // Unsigned 32-bit saturating add
 inline simde__m128i simde_mm_adds_epu32(simde__m128i a, simde__m128i b) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128i>(
+      vqaddq_u32(detail::BitCastVec<uint32x4_t>(a), detail::BitCastVec<uint32x4_t>(b)));
+#else
   return simde_mm_add_epi32(
       a, simde_mm_min_epu32(simde_mm_xor_si128(a, simde_mm_cmpeq_epi32(a, a)), b));
+#endif
 }
 
-// Signed 8-bit average (rounds towards zero)
+// Signed 8-bit average
 inline simde__m128i simde_mm_avg_epi8(simde__m128i a, simde__m128i b) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128i>(
+      vrhaddq_s8(detail::BitCastVec<int8x16_t>(a), detail::BitCastVec<int8x16_t>(b)));
+#else
   simde__m128i c = simde_mm_set1_epi8(char(128));
   return simde_mm_xor_si128(c,
                             simde_mm_avg_epu8(simde_mm_xor_si128(c, a), simde_mm_xor_si128(c, b)));
+#endif
 }
 
 // Signed 16-bit average
 inline simde__m128i simde_mm_avg_epi16(simde__m128i a, simde__m128i b) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128i>(
+      vrhaddq_s16(detail::BitCastVec<int16x8_t>(a), detail::BitCastVec<int16x8_t>(b)));
+#else
   simde__m128i c = simde_mm_set1_epi16(short(32768));
   return simde_mm_xor_si128(c,
                             simde_mm_avg_epu16(simde_mm_xor_si128(c, a), simde_mm_xor_si128(c, b)));
+#endif
 }
 
 // Signed 32-bit average
 inline simde__m128i simde_mm_avg_epi32(simde__m128i a, simde__m128i b) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128i>(
+      vrhaddq_s32(detail::BitCastVec<int32x4_t>(a), detail::BitCastVec<int32x4_t>(b)));
+#else
   simde__m128i sum = simde_mm_add_epi32(simde_mm_srai_epi32(a, 1), simde_mm_srai_epi32(b, 1));
   return simde_mm_add_epi32(sum,
                             simde_mm_and_si128(simde_mm_or_si128(a, b), simde_mm_set1_epi32(1)));
+#endif
 }
 
 // Convert unsigned 32-bit integers to floats
 inline simde__m128 simde_mm_cvtepu32_ps_(simde__m128i src1) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128>(vcvtq_f32_u32(detail::BitCastVec<uint32x4_t>(src1)));
+#else
   simde__m128i xmm1 = simde_mm_add_epi32(src1, simde_mm_set1_epi32(127));
   simde__m128i xmm0 = simde_mm_slli_epi32(src1, 31 - 8);
   xmm0 = simde_mm_srli_epi32(xmm0, 31);
@@ -153,30 +188,52 @@ inline simde__m128 simde_mm_cvtepu32_ps_(simde__m128i src1) {
   xmm0 = simde_mm_add_epi32(xmm0, simde_mm_set1_epi32(0x4F800000));
   simde__m128 xmm2 = simde_mm_cvtepi32_ps(src1);
   return simde_mm_blendv_ps(xmm2, simde_mm_castsi128_ps(xmm0), simde_mm_castsi128_ps(src1));
+#endif
 }
 
 // Permute bytes from two vectors based on control vector
 inline simde__m128i simde_mm_perm_epi8_(simde__m128i a, simde__m128i b, simde__m128i c) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const uint8x16_t vc = detail::BitCastVec<uint8x16_t>(c);
+  const uint8x16_t idx = veorq_u8(vandq_u8(vc, vdupq_n_u8(0x1F)), vdupq_n_u8(0x0F));
+  const uint8x16x2_t tbl = {
+      {detail::BitCastVec<uint8x16_t>(a), detail::BitCastVec<uint8x16_t>(b)}};
+  return detail::BitCastVec<simde__m128i>(vqtbl2q_u8(tbl, idx));
+#else
   simde__m128i d = simde_mm_set1_epi8(0xF);
   simde__m128i e = simde_mm_sub_epi8(d, simde_mm_and_si128(c, d));
   return simde_mm_blendv_epi8(simde_mm_shuffle_epi8(a, e), simde_mm_shuffle_epi8(b, e),
                               simde_mm_slli_epi32(c, 3));
+#endif
 }
 
 // Unsigned 8-bit compare greater than
 inline simde__m128i simde_mm_cmpgt_epu8(simde__m128i a, simde__m128i b) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128i>(
+      vcgtq_u8(detail::BitCastVec<uint8x16_t>(a), detail::BitCastVec<uint8x16_t>(b)));
+#else
   simde__m128i c = simde_mm_set1_epi8(char(128));
   return simde_mm_cmpgt_epi8(simde_mm_xor_si128(a, c), simde_mm_xor_si128(b, c));
+#endif
 }
 
 // Unsigned 16-bit compare greater than
 inline simde__m128i simde_mm_cmpgt_epu16(simde__m128i a, simde__m128i b) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128i>(
+      vcgtq_u16(detail::BitCastVec<uint16x8_t>(a), detail::BitCastVec<uint16x8_t>(b)));
+#else
   simde__m128i c = simde_mm_set1_epi16(short(32768));
   return simde_mm_cmpgt_epi16(simde_mm_xor_si128(a, c), simde_mm_xor_si128(b, c));
+#endif
 }
 
 // Vector Convert To Signed Fixed-Point Word Saturate
 inline simde__m128i simde_mm_vctsxs(simde__m128 src1) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128i>(vcvtq_s32_f32(detail::BitCastVec<float32x4_t>(src1)));
+#else
   simde__m128 xmm2 = simde_mm_cmpunord_ps(src1, src1);
   simde__m128i xmm0 = simde_mm_cvttps_epi32(src1);
   simde__m128i xmm1 = simde_mm_cmpeq_epi32(xmm0, simde_mm_set1_epi32(INT_MIN));
@@ -185,12 +242,16 @@ inline simde__m128i simde_mm_vctsxs(simde__m128 src1) {
                                         simde_mm_castsi128_ps(simde_mm_set1_epi32(INT_MAX)),
                                         simde_mm_castsi128_ps(xmm1));
   return simde_mm_andnot_si128(simde_mm_castps_si128(xmm2), simde_mm_castps_si128(dest));
+#endif
 }
 
 // Vector Convert To Unsigned Fixed-Point Word Saturate
 // Convert float to unsigned int with saturation to [0, UINT_MAX]
 // NaN -> 0, negative -> 0, > UINT_MAX -> UINT_MAX
 inline simde__m128i simde_mm_vctuxs(simde__m128 src1) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return detail::BitCastVec<simde__m128i>(vcvtq_u32_f32(detail::BitCastVec<float32x4_t>(src1)));
+#else
   simde__m128 nan_mask = simde_mm_cmpunord_ps(src1, src1);
   simde__m128 neg_mask = simde_mm_cmplt_ps(src1, simde_mm_setzero_ps());
   simde__m128 max_val = simde_mm_set1_ps(4294967295.0f);  // UINT_MAX as float
@@ -220,6 +281,7 @@ inline simde__m128i simde_mm_vctuxs(simde__m128 src1) {
       simde_mm_and_si128(simde_mm_castps_si128(overflow_mask), simde_mm_set1_epi32(-1)));
 
   return result;
+#endif
 }
 
 // Vector Shift Right
@@ -245,8 +307,8 @@ inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
   return simde_mm_or_si128(low_shifted, high_carry);
 #elif defined(__aarch64__) || defined(_M_ARM64)
   // ARM64 NEON implementation using vld1/vst1 for conversion
-  uint64_t vals[2];
-  uint64_t res[2] = {0, 0};
+  alignas(16) uint64_t vals[2];
+  alignas(16) uint64_t res[2] = {0, 0};
 
   // Store simde__m128i to memory
   simde_mm_store_si128((simde__m128i*)vals, a);
@@ -259,7 +321,7 @@ inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
   uint64x2_t low_shifted = vshlq_u64(va, shift_vector);
 
   // For the carry, we need right shift
-  int64x2_t rshift_vector = vdupq_n_s64(64 - shift);
+  int64x2_t rshift_vector = vdupq_n_s64(-(64 - shift));
   uint64x2_t high_carry = vshlq_u64(va, rshift_vector);
 
   // Combine results
@@ -284,8 +346,6 @@ inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b) {
   int shift_bytes = (simde_mm_extract_epi8(b, 0) >> 3) & 0xF;
   if (shift_bytes == 0)
     return a;
-  if (shift_bytes >= 16)
-    return simde_mm_setzero_si128();
 
 #if defined(__x86_64__) || defined(_M_X64)
   alignas(16) uint8_t src[16], dst[16];
@@ -295,8 +355,8 @@ inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b) {
   return simde_mm_load_si128((simde__m128i*)dst);
 #elif defined(__aarch64__) || defined(_M_ARM64)
   // ARM64 NEON implementation using memory for conversion
-  uint8_t src[16];
-  uint8_t dst[16] = {0};
+  alignas(16) uint8_t src[16];
+  alignas(16) uint8_t dst[16] = {0};
 
   simde_mm_store_si128((simde__m128i*)src, a);
   memcpy(dst + shift_bytes, src, 16 - shift_bytes);
@@ -315,8 +375,6 @@ inline simde__m128i simde_mm_vsro(simde__m128i a, simde__m128i b) {
   int shift_bytes = (simde_mm_extract_epi8(b, 0) >> 3) & 0xF;
   if (shift_bytes == 0)
     return a;
-  if (shift_bytes >= 16)
-    return simde_mm_setzero_si128();
 
 #if defined(__x86_64__) || defined(_M_X64)
   alignas(16) uint8_t src[16], dst[16];
@@ -326,8 +384,8 @@ inline simde__m128i simde_mm_vsro(simde__m128i a, simde__m128i b) {
   return simde_mm_load_si128((simde__m128i*)dst);
 #elif defined(__aarch64__) || defined(_M_ARM64)
   // ARM64 NEON implementation using memory for conversion
-  uint8_t src[16];
-  uint8_t dst[16] = {0};
+  alignas(16) uint8_t src[16];
+  alignas(16) uint8_t dst[16] = {0};
 
   simde_mm_store_si128((simde__m128i*)src, a);
   memcpy(dst, src + shift_bytes, 16 - shift_bytes);
@@ -340,6 +398,11 @@ inline simde__m128i simde_mm_vsro(simde__m128i a, simde__m128i b) {
 
 // Variable 16-bit shift left: widen to 32-bit, shift, narrow back
 inline simde__m128i simde_mm_sllv_epi16(simde__m128i a, simde__m128i count) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const uint16x8_t va = detail::BitCastVec<uint16x8_t>(a);
+  const uint16x8_t vc = vminq_u16(detail::BitCastVec<uint16x8_t>(count), vdupq_n_u16(16));
+  return detail::BitCastVec<simde__m128i>(vshlq_u16(va, vreinterpretq_s16_u16(vc)));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi16(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi16(a, zero);
@@ -351,6 +414,7 @@ inline simde__m128i simde_mm_sllv_epi16(simde__m128i a, simde__m128i count) {
   r_lo = simde_mm_and_si128(r_lo, mask16);
   r_hi = simde_mm_and_si128(r_hi, mask16);
   return simde_mm_packus_epi32(r_lo, r_hi);
+#endif
 }
 
 // Variable 16-bit logical right shift: widen to 32-bit, shift, narrow back
@@ -380,6 +444,11 @@ inline simde__m128i simde_mm_srav_epi16(simde__m128i a, simde__m128i count) {
 
 // Variable 8-bit shift left: widen to 16-bit, shift, narrow back
 inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const uint8x16_t va = detail::BitCastVec<uint8x16_t>(a);
+  const uint8x16_t vc = vminq_u8(detail::BitCastVec<uint8x16_t>(count), vdupq_n_u8(8));
+  return detail::BitCastVec<simde__m128i>(vshlq_u8(va, vreinterpretq_s8_u8(vc)));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi8(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi8(a, zero);
@@ -391,6 +460,7 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
   r_lo = simde_mm_and_si128(r_lo, mask8);
   r_hi = simde_mm_and_si128(r_hi, mask8);
   return simde_mm_packus_epi16(r_lo, r_hi);
+#endif
 }
 
 }  // namespace rex::ppc

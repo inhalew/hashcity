@@ -11,9 +11,10 @@
 
 #pragma once
 
-#include <mutex>
-#include <queue>
-#include <stack>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/thread.h>
@@ -21,6 +22,10 @@
 #include <SDL3/SDL.h>
 
 namespace rex::audio::sdl {
+
+uint64_t GetAudioUnderrunBlockCount();
+uint64_t GetAudioFilledBlockCount();
+void ResetAudioBlockCounters();
 
 class SDLAudioDriver : public AudioDriver {
  public:
@@ -52,9 +57,14 @@ class SDLAudioDriver : public AudioDriver {
   static const uint32_t frame_samples_ = frame_channels_ * channel_samples_;
   static const uint32_t frame_size_ = sizeof(float) * frame_samples_;
   static const uint32_t silent_frame_duration_microseconds_ = 5333;
-  std::queue<float*> frames_queued_ = {};
-  std::stack<float*> frames_unused_ = {};
-  std::mutex frames_mutex_ = {};
+  static constexpr uint32_t kRingCapacity = 128;
+  static constexpr uint32_t kRingMask = kRingCapacity - 1;
+
+  std::unique_ptr<float[]> ring_storage_;
+  alignas(64) std::atomic<uint32_t> write_index_{0};
+  alignas(64) std::atomic<uint32_t> read_index_{0};
+  std::array<float, 6> last_samples_{};
+  bool in_underrun_ = false;
 };
 
 }  // namespace rex::audio::sdl

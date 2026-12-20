@@ -112,7 +112,20 @@ if(REXGLUE_USE_VULKAN)
     target_link_libraries(rexruntime PUBLIC
         volk::volk
         GPUOpen::VulkanMemoryAllocator
-        SPIRV-Tools-static
     )
+    if(TARGET SPIRV-Tools-static)
+        target_link_libraries(rexruntime PUBLIC SPIRV-Tools-static)
+    else()
+        target_link_libraries(rexruntime PUBLIC SPIRV-Tools-headers)
+    endif()
     target_compile_definitions(rexruntime PUBLIC REX_HAS_VULKAN=1)
+endif()
+
+if(ANDROID)
+    target_link_libraries(rexruntime PRIVATE log)
+    target_link_options(rexruntime PRIVATE
+        "-Wl,--export-dynamic-symbol=liberty_android_trim_archive_cache"
+        "-Wl,--export-dynamic-symbol=liberty_android_get_archive_cache_stats"
+        "-Wl,--export-dynamic-symbol=liberty_android_start_map_prewarm"
+    )
 endif()

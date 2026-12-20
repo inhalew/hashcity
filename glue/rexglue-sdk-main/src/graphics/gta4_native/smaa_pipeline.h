@@ -61,6 +61,9 @@ class SmaaPipeline {
     uint32_t staging_buffers = 0;
   };
 
+  bool WarmUp(const ui::vulkan::VulkanDevice* device, VkPipelineCache pipeline_cache) {
+    return EnsureStaticResources(device, pipeline_cache);
+  }
   bool Record(VkCommandBuffer command_buffer, const ui::vulkan::VulkanDevice* device,
               VkDescriptorPool frame_descriptor_pool, VkPipelineCache pipeline_cache,
               VkImage source_image, VkImageView source_view, VkImageLayout& source_layout,

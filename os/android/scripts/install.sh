@@ -11,7 +11,7 @@ for arg in "$@"; do
     *) VARIANT="$arg" ;;
   esac
 done
-APK="$APP_DIR/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk"
+APK="$APP_DIR/app/build/outputs/apk/$VARIANT/hashcity-$VARIANT.apk"
 [ -f "$APK" ] || { echo "no APK at $APK - run build_apk.sh $VARIANT"; exit 1; }
 
 adbs install -r -g "$(winpath "$APK")"

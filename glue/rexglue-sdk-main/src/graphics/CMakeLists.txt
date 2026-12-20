@@ -126,13 +126,7 @@ function(rexgpu_configure_plugin target export_name)
     if(REXGLUE_USE_VULKAN)
         target_link_libraries(${target} PRIVATE
             volk::volk
-            glslang::SPIRV
             GPUOpen::VulkanMemoryAllocator
-            glslang
-            MachineIndependent
-            GenericCodeGen
-            OSDependent
-            OGLCompiler
         )
     endif()
 
@@ -145,12 +139,24 @@ function(rexgpu_configure_plugin target export_name)
     endif()
 endfunction()
 
-add_library(rexgpu-xenos SHARED
-    plugin_main.cpp
-    ${REXGPU_XENOS_SOURCES}
-)
-add_library(rex::gpu-xenos ALIAS rexgpu-xenos)
-rexgpu_configure_plugin(rexgpu-xenos gpu-xenos)
+if(REXGLUE_BUILD_XENOS_GPU)
+    add_library(rexgpu-xenos SHARED
+        plugin_main.cpp
+        ${REXGPU_XENOS_SOURCES}
+    )
+    add_library(rex::gpu-xenos ALIAS rexgpu-xenos)
+    rexgpu_configure_plugin(rexgpu-xenos gpu-xenos)
+    if(REXGLUE_USE_VULKAN)
+        target_link_libraries(rexgpu-xenos PRIVATE
+            glslang::SPIRV
+            glslang
+            MachineIndependent
+            GenericCodeGen
+            OSDependent
+            OGLCompiler
+        )
+    endif()
+endif()
 
 if(REXGLUE_USE_VULKAN)
     if(REXGLUE_BUILD_TESTS)
@@ -238,7 +244,9 @@ if(REXGLUE_USE_VULKAN)
             endif()
         endif()
     elseif(CMAKE_HOST_UNIX AND GTA4_NATIVE_DXC_ARCH STREQUAL "x64")
-        set(GTA4_NATIVE_DXC "${GTA4_NATIVE_DXC_ROOT}/bin/x64/dxc-linux")
+        if(NOT GTA4_NATIVE_DXC)
+            set(GTA4_NATIVE_DXC "${GTA4_NATIVE_DXC_ROOT}/bin/x64/dxc-linux")
+        endif()
         if(NOT GTA4_NATIVE_DXC_LIBRARY_PATH)
             set(GTA4_NATIVE_DXC_LIBRARY_PATH "${GTA4_NATIVE_DXC_ROOT}/lib/x64")
         endif()
@@ -291,7 +299,6 @@ if(REXGLUE_USE_VULKAN)
     add_library(rexgpu-gta4-native SHARED
         gta4_native/graphics_system.cpp
         gta4_native/core/font_atlas.cpp
-        gta4_native/shader_override_policy.h
         gta4_native/native_buffer_arena.cpp
         gta4_native/native_descriptor_backend.cpp
         gta4_native/native_frame_context.cpp
@@ -318,6 +325,8 @@ if(REXGLUE_USE_VULKAN)
     )
     if(APPLE)
         target_sources(rexgpu-gta4-native PRIVATE gta4_native/native_resource_reclaimer_mac.mm)
+    elseif(ANDROID)
+        target_sources(rexgpu-gta4-native PRIVATE gta4_native/android_precompile_jni.cpp)
     endif()
     add_library(rex::gpu-gta4-native ALIAS rexgpu-gta4-native)
     rexgpu_configure_plugin(rexgpu-gta4-native gpu-gta4-native)
@@ -337,10 +346,16 @@ if(REXGLUE_USE_VULKAN)
     endif()
     # ThinLTO inside the renderer plugin (recorder and render worker).
     if(ANDROID)
+        target_link_options(rexgpu-gta4-native PRIVATE "-Wl,-z,max-page-size=16384")
+        target_compile_options(rexgpu-gta4-native PRIVATE $<$<CONFIG:RELWITHDEBINFO>:-O3>)
+        if(NOT LIBERTY_THINLTO_JOBS)
+            set(LIBERTY_THINLTO_JOBS 2)
+        endif()
         option(LIBERTY_ANDROID_RENDERER_THINLTO "ThinLTO for the native renderer on Android" ON)
         if(LIBERTY_ANDROID_RENDERER_THINLTO)
             target_compile_options(rexgpu-gta4-native PRIVATE -flto=thin)
-            target_link_options(rexgpu-gta4-native PRIVATE -flto=thin "-Wl,--thinlto-jobs=8"
+            target_link_options(rexgpu-gta4-native PRIVATE -flto=thin
+                "-Wl,--thinlto-jobs=${LIBERTY_THINLTO_JOBS}"
                 "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache-renderer")
         endif()
     endif()
@@ -357,14 +372,15 @@ if(REXGLUE_USE_VULKAN)
     # Same switch as libmain (gta4-recomp/CMakeLists.txt): "generate" records
     # files/pgo/rexgpu-*.profraw, a .profdata path optimizes with it.
     if(ANDROID AND LIBERTY_ANDROID_PGO)
-        target_sources(rexgpu-gta4-native PRIVATE gta4_native/android_pgo_dump.cpp)
         if(LIBERTY_ANDROID_PGO STREQUAL "generate")
+            target_sources(rexgpu-gta4-native PRIVATE gta4_native/android_pgo_dump.cpp)
             target_compile_options(rexgpu-gta4-native PRIVATE -fprofile-generate)
             target_link_options(rexgpu-gta4-native PRIVATE -fprofile-generate)
             target_compile_definitions(rexgpu-gta4-native PRIVATE LIBERTY_PGO_GENERATE=1)
         else()
             target_compile_options(rexgpu-gta4-native PRIVATE "-fprofile-use=${LIBERTY_ANDROID_PGO}"
-                -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+                -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+                -Wno-backend-plugin)
             target_link_options(rexgpu-gta4-native PRIVATE "-fprofile-use=${LIBERTY_ANDROID_PGO}")
         endif()
     endif()

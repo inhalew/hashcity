@@ -16,18 +16,11 @@ class NativeDrawStateCache {
   void Reset() { *this = {}; }
 
   bool UpdatePipeline(uint64_t pipeline) {
-    if (!pipeline_.Update(pipeline)) {
-      return false;
-    }
-    // A different pipeline can contain static state that invalidates dynamic
-    // values. Conservatively re-emit them even for compatible native pipelines.
-    viewport_ = {};
-    scissor_ = {};
-    depth_bias_ = {};
-    stencil_ = {};
-    blend_constants_ = {};
-    push_constants_ = {};
-    return true;
+    // All created graphics pipelines mark the dynamic state we track as dynamic,
+    // and external vkCmdBindPipeline / temporal / render-target changes call
+    // Reset(). Preserving tracked dynamic state across pipeline switches avoids
+    // redundant driver calls for unchanged viewport/scissor/depth-bias/stencil/blend.
+    return pipeline_.Update(pipeline);
   }
 
   bool UpdateDescriptors(uint64_t layout,
@@ -46,12 +39,16 @@ class NativeDrawStateCache {
   bool UpdatePushConstants(uint64_t layout, const std::array<uint64_t, 3>& addresses) {
     return push_constants_.Update({layout, addresses});
   }
-  // Vertex buffer bindings are command-buffer state that survives pipeline
-  // and render-pass changes; the command buffer is part of the value.
+  // Vertex and index buffer bindings are command-buffer state that survives
+  // pipeline and render-pass changes; the command buffer is part of the value.
   bool UpdateVertexBuffer(uint64_t command_buffer, uint32_t binding, uint64_t buffer,
                           uint64_t offset) {
     if (binding >= vertex_buffers_.size()) return true;
     return vertex_buffers_[binding].Update({command_buffer, buffer, offset});
+  }
+  bool UpdateIndexBuffer(uint64_t command_buffer, uint64_t buffer, uint64_t offset,
+                         uint32_t index_type) {
+    return index_buffer_.Update({command_buffer, buffer, offset, uint64_t(index_type)});
   }
 
  private:
@@ -82,6 +79,7 @@ class NativeDrawStateCache {
   Tracked<std::array<uint32_t, 4>> blend_constants_;
   Tracked<LayoutValues<3>> push_constants_;
   std::array<Tracked<std::array<uint64_t, 3>>, 32> vertex_buffers_;
+  Tracked<std::array<uint64_t, 4>> index_buffer_;
 };
 
 }  // namespace rex::graphics::gta4_native

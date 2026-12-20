@@ -2,6 +2,9 @@
 
 #include <array>
 #include <cstdint>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <simde/x86/sse.h>
 #include <simde/x86/ssse3.h>
 
@@ -20,6 +23,25 @@ inline RampedMixState AccumulateRamped256(
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
+#if defined(__aarch64__)
+  // Native ARM64 NEON 16-byte reverse: rev64.16b + ext.16b #8 avoids tbl mask load.
+  const auto load = [](const uint8_t* p) -> simde__m128 {
+    uint8x16_t b = vld1q_u8(p);
+    b = vrev64q_u8(b);
+    b = vextq_u8(b, b, 8);
+    simde__m128 out;
+    float32x4_t f = vreinterpretq_f32_u8(b);
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+  };
+  const auto store = [](uint8_t* p, simde__m128 value) {
+    float32x4_t f;
+    std::memcpy(&f, &value, sizeof(f));
+    uint8x16_t b = vrev64q_u8(vreinterpretq_u8_f32(f));
+    b = vextq_u8(b, b, 8);
+    vst1q_u8(p, b);
+  };
+#else
   const auto reverse = simde_mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
   const auto load = [&](const uint8_t* p) {
     return simde_mm_castsi128_ps(simde_mm_shuffle_epi8(
@@ -29,6 +51,7 @@ inline RampedMixState AccumulateRamped256(
     simde_mm_storeu_si128(reinterpret_cast<simde__m128i*>(p),
                          simde_mm_shuffle_epi8(simde_mm_castps_si128(value), reverse));
   };
+#endif
   const auto accumulate = [](simde__m128 sample, simde__m128 gain, simde__m128 previous) {
     return simde_mm_add_ps(simde_mm_mul_ps(sample, gain), previous);
   };

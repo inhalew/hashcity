@@ -10,6 +10,7 @@
 */
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include <rex/audio/xma/context.h>
@@ -43,6 +44,19 @@ extern "C" {
 // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
 
 namespace rex::audio {
+
+namespace {
+std::atomic<bool> g_liberty_audio_muted{false};
+}  // namespace
+
+extern "C" __attribute__((visibility("default"), used)) void liberty_android_set_audio_muted(
+    int muted) {
+  g_liberty_audio_muted.store(muted != 0, std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"), used)) int liberty_android_is_audio_muted() {
+  return g_liberty_audio_muted.load(std::memory_order_relaxed) ? 1 : 0;
+}
 
 using stream::BitStream;
 
@@ -717,59 +731,78 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     return;
   }
 
-  xma_frame_.fill(0);
-
-  const uint32_t padding_start =
-      static_cast<uint8_t>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size_));
-
-  raw_frame_.fill(0);
-
-  const uint64_t handoff_decode_start=handoff::Enabled()?handoff::Clock():0;
-  if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
-    // Do not submit a new voice to the previous voice's codec on init failure.
-    data->error_status = 4;
-    return;
-  }
-  PreparePacket(packet_info.current_frame_size_, padding_start);
-  const bool handoff_decoded = DecodePacket(av_context_, av_packet_, av_frame_);
-  if (handoff_decode_start) {
-    const uint64_t decode_ns=handoff::Clock()-handoff_decode_start;
-    const uint32_t channels=uint32_t(data->is_stereo)+1;
-    const auto planes=reinterpret_cast<const float* const*>(av_frame_->data);
-    handoff::Signal signal;
-    const bool valid_frame=handoff_decoded && av_frame_->nb_samples>=int(kSamplesPerFrame) && planes[0] && (channels==1||planes[1]);
-    if(valid_frame)signal=handoff::Inspect(planes,nullptr,kSamplesPerFrame,channels);
-    ++handoff_frame_;
-    handoff::Record(handoff_decoded?"xma-frame":"xma-no-frame",id_,{handoff_generation_,handoff_codec_epoch_,handoff_frame_,uint64_t(reinterpret_cast<uintptr_t>(av_context_)),data->input_buffer_0_ptr,data->input_buffer_1_ptr,data->current_buffer,data->input_buffer_read_offset,data->output_buffer_ptr,uint64_t(data->sample_rate),channels,data->error_status,uint64_t(av_frame_->nb_samples),uint64_t(av_context_?av_context_->frame_number:0),decode_ns,handoff::Clock()-handoff_decode_start-decode_ns},nullptr,&signal);
-    if(valid_frame && (handoff_frame_<=4 || signal.nonfinite || (signal.clipped && handoff_frame_%32==0)))
-      handoff::Capture(handoff::Stage::Decoded,nullptr,kSamplesPerFrame,channels,GetSampleRate(data->sample_rate),id_,handoff_frame_,handoff_generation_,handoff_codec_epoch_,false,planes);
-  }
-  if (!handoff_decoded || av_frame_->nb_samples != int(kSamplesPerFrame) ||
-      !av_frame_->data[0] || (data->is_stereo && !av_frame_->data[1])) {
-    // No loop count/cursor change is committed for a failed decode.
-    data->error_status = 4;
-    return;
-  }
-  if (handoff_decoded) {
-    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
-                 raw_frame_.data());
+  if (g_liberty_audio_muted.load(std::memory_order_relaxed) && !handoff::Enabled()) {
+    // Preserve guest XMA buffer cursors, loop counters, and output cadence so
+    // cutscenes and missions never stall while skipping FFmpeg decode and PCM conversion.
+    raw_frame_.fill(0);
+    decoder_reset_pending_ = true;  // Clean FFmpeg reset when unmuted (no MDCT pop).
     current_frame_remaining_subframes_ = 4 << data->is_stereo;
-
-    // Loop end: limit output to subframes 0..loop_subframe_end.
     if (is_loop_end_frame) {
       loop_frame_output_limit_ = (data->loop_subframe_end + 1) << data->is_stereo;
     } else {
       loop_frame_output_limit_ = 0;
     }
-
-    // Loop start: skip leading subframes per loop_subframe_skip.
     if (loop_start_skip_pending_) {
       const uint8_t skip = data->loop_subframe_skip << data->is_stereo;
-      // Four is valid: decode the complete priming frame for its overlap
-      // history, then emit none of it. It is not a request to play the frame.
       current_frame_remaining_subframes_ -=
           std::min<uint8_t>(skip, current_frame_remaining_subframes_);
       loop_start_skip_pending_ = false;
+    }
+  } else {
+    xma_frame_.fill(0);
+
+    const uint32_t padding_start =
+        static_cast<uint8_t>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size_));
+
+    raw_frame_.fill(0);
+
+    const uint64_t handoff_decode_start=handoff::Enabled()?handoff::Clock():0;
+    if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
+      // Do not submit a new voice to the previous voice's codec on init failure.
+      data->error_status = 4;
+      return;
+    }
+    PreparePacket(packet_info.current_frame_size_, padding_start);
+    const bool handoff_decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+    if (handoff_decode_start) {
+      const uint64_t decode_ns=handoff::Clock()-handoff_decode_start;
+      const uint32_t channels=uint32_t(data->is_stereo)+1;
+      const auto planes=reinterpret_cast<const float* const*>(av_frame_->data);
+      handoff::Signal signal;
+      const bool valid_frame=handoff_decoded && av_frame_->nb_samples>=int(kSamplesPerFrame) && planes[0] && (channels==1||planes[1]);
+      if(valid_frame)signal=handoff::Inspect(planes,nullptr,kSamplesPerFrame,channels);
+      ++handoff_frame_;
+      handoff::Record(handoff_decoded?"xma-frame":"xma-no-frame",id_,{handoff_generation_,handoff_codec_epoch_,handoff_frame_,uint64_t(reinterpret_cast<uintptr_t>(av_context_)),data->input_buffer_0_ptr,data->input_buffer_1_ptr,data->current_buffer,data->input_buffer_read_offset,data->output_buffer_ptr,uint64_t(data->sample_rate),channels,data->error_status,uint64_t(av_frame_->nb_samples),uint64_t(av_context_?av_context_->frame_number:0),decode_ns,handoff::Clock()-handoff_decode_start-decode_ns},nullptr,&signal);
+      if(valid_frame && (handoff_frame_<=4 || signal.nonfinite || (signal.clipped && handoff_frame_%32==0)))
+        handoff::Capture(handoff::Stage::Decoded,nullptr,kSamplesPerFrame,channels,GetSampleRate(data->sample_rate),id_,handoff_frame_,handoff_generation_,handoff_codec_epoch_,false,planes);
+    }
+    if (!handoff_decoded || av_frame_->nb_samples != int(kSamplesPerFrame) ||
+        !av_frame_->data[0] || (data->is_stereo && !av_frame_->data[1])) {
+      // No loop count/cursor change is committed for a failed decode.
+      data->error_status = 4;
+      return;
+    }
+    if (handoff_decoded) {
+      ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+                   raw_frame_.data());
+      current_frame_remaining_subframes_ = 4 << data->is_stereo;
+
+      // Loop end: limit output to subframes 0..loop_subframe_end.
+      if (is_loop_end_frame) {
+        loop_frame_output_limit_ = (data->loop_subframe_end + 1) << data->is_stereo;
+      } else {
+        loop_frame_output_limit_ = 0;
+      }
+
+      // Loop start: skip leading subframes per loop_subframe_skip.
+      if (loop_start_skip_pending_) {
+        const uint8_t skip = data->loop_subframe_skip << data->is_stereo;
+        // Four is valid: decode the complete priming frame for its overlap
+        // history, then emit none of it. It is not a request to play the frame.
+        current_frame_remaining_subframes_ -=
+            std::min<uint8_t>(skip, current_frame_remaining_subframes_);
+        loop_start_skip_pending_ = false;
+      }
     }
   }
 

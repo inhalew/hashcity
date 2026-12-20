@@ -1,4 +1,4 @@
-package com.libertyrecomp;
+package com.hashcity;
 
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
@@ -33,7 +33,7 @@ import java.util.Locale;
  */
 final class CrashReports {
 
-    private static final String TAG = "LibertyCrash";
+    private static final String TAG = "HashCityCrash";
     private static final String PREFS = "crash_reports";
     private static final String SEEN = "seen_until";
     private static final String DISMISSED = "dismissed";
@@ -176,7 +176,7 @@ final class CrashReports {
             summary += " (status " + exit.getStatus() + ")";
         }
 
-        text.append("Liberty Recompiled for Android - crash report\n");
+        text.append("HashCity for Android - crash report\n");
         text.append("summary: ").append(summary).append('\n');
         text.append("time: ").append(new Date(exit.getTimestamp())).append('\n');
         text.append("process: ").append(exit.getProcessName()).append(" pid ").append(exit.getPid())
@@ -214,7 +214,10 @@ final class CrashReports {
     }
 
     private static String newestRuntimeLog(File dataRoot) {
-        File[] logs = new File(dataRoot, "Liberty Recompiled/logs").listFiles(File::isFile);
+        File[] logs = new File(dataRoot, "HashCity/logs").listFiles(File::isFile);
+        if (logs == null || logs.length == 0) {
+            logs = new File(dataRoot, "Liberty Recompiled/logs").listFiles(File::isFile);
+        }
         if (logs == null || logs.length == 0) return "";
         File newest = logs[0];
         for (File log : logs) if (log.lastModified() > newest.lastModified()) newest = log;
@@ -447,13 +450,16 @@ final class CrashReports {
             java.util.regex.Matcher m = java.util.regex.Pattern
                     .compile("for signal (\\d+)").matcher(abortMessage);
             if (m.find()) {
-                switch (Integer.parseInt(m.group(1))) {
-                    case 4: return "SIGILL (illegal instruction)";
-                    case 6: return "SIGABRT";
-                    case 7: return "SIGBUS (bus error)";
-                    case 8: return "SIGFPE";
-                    case 11: return "SIGSEGV (invalid memory access)";
-                    default: return "signal " + m.group(1);
+                try {
+                    switch (Integer.parseInt(m.group(1))) {
+                        case 4: return "SIGILL (illegal instruction)";
+                        case 6: return "SIGABRT";
+                        case 7: return "SIGBUS (bus error)";
+                        case 8: return "SIGFPE";
+                        case 11: return "SIGSEGV (invalid memory access)";
+                        default: return "signal " + m.group(1);
+                    }
+                } catch (NumberFormatException ignored) {
                 }
             }
             return signal;

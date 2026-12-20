@@ -22,6 +22,19 @@ endfunction()
 
 # ── Dependency validation ────────────────────────────────────────────────
 if(NOT WIN32)
+    if(ANDROID)
+        if(NOT Vulkan_INCLUDE_DIR AND EXISTS "${CMAKE_SYSROOT}/usr/include/vulkan/vulkan_core.h")
+            set(Vulkan_INCLUDE_DIR "${CMAKE_SYSROOT}/usr/include" CACHE PATH "" FORCE)
+        endif()
+        if(NOT Vulkan_LIBRARY AND DEFINED ANDROID_PLATFORM_LEVEL AND
+           EXISTS "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/${ANDROID_PLATFORM_LEVEL}/libvulkan.so")
+            set(Vulkan_LIBRARY "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/${ANDROID_PLATFORM_LEVEL}/libvulkan.so"
+                CACHE FILEPATH "" FORCE)
+        elseif(NOT Vulkan_LIBRARY AND EXISTS "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/29/libvulkan.so")
+            set(Vulkan_LIBRARY "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/29/libvulkan.so"
+                CACHE FILEPATH "" FORCE)
+        endif()
+    endif()
     find_package(Vulkan QUIET)
     if(NOT Vulkan_FOUND)
         message(WARNING
@@ -187,6 +200,14 @@ if(TARGET amd_fidelityfx_vk)
     set_target_properties(amd_fidelityfx_vk PROPERTIES
         INTERFACE_INCLUDE_DIRECTORIES ""
     )
+    if(ANDROID)
+        set_target_properties(amd_fidelityfx_vk PROPERTIES
+            RELWITHDEBINFO_POSTFIX ""
+            LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/linux-arm64"
+            LIBRARY_OUTPUT_DIRECTORY_RELEASE "${REXGLUE_ROOT}/out/linux-arm64"
+            LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${REXGLUE_ROOT}/out/linux-arm64"
+        )
+    endif()
     # An internal interface target gives renderer adapters the correct headers
     # and provider availability without exporting the SDK's source paths.
     add_library(rexglue_fidelityfx_vulkan INTERFACE)

@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <rex/chrono/clock.h>
 #include <type_traits>
 #include <utility>
@@ -6,18 +7,27 @@
 
 namespace rex::graphics::gta4_native::profile {
 inline thread_local CpuRecorder* current_cpu_recorder = nullptr;
+inline std::atomic<uint32_t> active_cpu_recorders{0};
 inline uint64_t CpuTick() {
   return rex::chrono::Clock::QueryHostTickCount();
 }
+#if defined(__clang__) || defined(__GNUC__)
+#define GTA4_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define GTA4_ALWAYS_INLINE inline
+#endif
+
 class CpuScope {
  public:
-  explicit CpuScope(CpuOp op) : owner_(current_cpu_recorder) {
-    if (owner_ && owner_->active())
+  GTA4_ALWAYS_INLINE explicit CpuScope(CpuOp op) {
+    if (active_cpu_recorders.load(std::memory_order_relaxed) == 0) [[likely]] return;
+    owner_ = current_cpu_recorder;
+    if (owner_ && owner_->active()) [[unlikely]]
       token_ = owner_->Enter(op, CpuTick());
   }
-  ~CpuScope() { End(); }
-  void End() {
-    if (token_) {
+  GTA4_ALWAYS_INLINE ~CpuScope() { End(); }
+  GTA4_ALWAYS_INLINE void End() {
+    if (token_) [[unlikely]] {
       owner_->Leave(token_, CpuTick());
       token_ = {};
     }
@@ -31,16 +41,20 @@ class CpuScope {
 };
 class CpuPhaseScope {
  public:
-  explicit CpuPhaseScope(CpuPhase phase) : owner_(current_cpu_recorder) {
-    if (owner_)
+  explicit CpuPhaseScope(CpuPhase phase) {
+    if (active_cpu_recorders.load(std::memory_order_relaxed) == 0) [[likely]] return;
+    owner_ = current_cpu_recorder;
+    if (owner_) [[unlikely]]
       prior_ = owner_->SetPhase(phase);
   }
   ~CpuPhaseScope() {
-    if (owner_)
+    if (owner_) [[unlikely]]
       owner_->SetPhase(prior_);
   }
+  CpuPhaseScope(const CpuPhaseScope&) = delete;
+  CpuPhaseScope& operator=(const CpuPhaseScope&) = delete;
   void Set(CpuPhase phase) {
-    if (owner_)
+    if (owner_) [[unlikely]]
       owner_->SetPhase(phase);
   }
 
@@ -50,7 +64,9 @@ class CpuPhaseScope {
 };
 class CpuContextScope {
  public:
-  explicit CpuContextScope(CpuContext context) : owner_(current_cpu_recorder) {
+  explicit CpuContextScope(CpuContext context) {
+    if (active_cpu_recorders.load(std::memory_order_relaxed) == 0) [[likely]] return;
+    owner_ = current_cpu_recorder && current_cpu_recorder->active() ? current_cpu_recorder : nullptr;
     if (owner_)
       prior_ = owner_->SetContext(context);
   }
@@ -58,9 +74,9 @@ class CpuContextScope {
   // otherwise chase pipeline and shader pointers for nothing.
   template <typename MakeContext,
             typename = std::enable_if_t<std::is_invocable_r_v<CpuContext, MakeContext&>>>
-  explicit CpuContextScope(MakeContext&& make)
-      : owner_(current_cpu_recorder && current_cpu_recorder->active() ? current_cpu_recorder
-                                                                       : nullptr) {
+  explicit CpuContextScope(MakeContext&& make) {
+    if (active_cpu_recorders.load(std::memory_order_relaxed) == 0) [[likely]] return;
+    owner_ = current_cpu_recorder && current_cpu_recorder->active() ? current_cpu_recorder : nullptr;
     if (owner_)
       prior_ = owner_->SetContext(make());
   }
@@ -68,6 +84,8 @@ class CpuContextScope {
     if (owner_)
       owner_->SetContext(prior_);
   }
+  CpuContextScope(const CpuContextScope&) = delete;
+  CpuContextScope& operator=(const CpuContextScope&) = delete;
 
  private:
   CpuRecorder* owner_ = nullptr;
@@ -77,11 +95,23 @@ class CpuRecorderBinding {
  public:
   explicit CpuRecorderBinding(CpuRecorder* recorder) : prior_(current_cpu_recorder) {
     current_cpu_recorder = recorder;
+    if (recorder != nullptr) {
+      active_cpu_recorders.fetch_add(1, std::memory_order_relaxed);
+      bound_ = recorder;
+    }
   }
-  ~CpuRecorderBinding() { current_cpu_recorder = prior_; }
+  ~CpuRecorderBinding() {
+    if (bound_ != nullptr) {
+      active_cpu_recorders.fetch_sub(1, std::memory_order_relaxed);
+    }
+    current_cpu_recorder = prior_;
+  }
+  CpuRecorderBinding(const CpuRecorderBinding&) = delete;
+  CpuRecorderBinding& operator=(const CpuRecorderBinding&) = delete;
 
  private:
   CpuRecorder* prior_;
+  CpuRecorder* bound_ = nullptr;
 };
 template <typename Fn>
 decltype(auto) CpuCall(CpuOp op, Fn&& fn) {

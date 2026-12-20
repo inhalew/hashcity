@@ -37,6 +37,13 @@ class NativeCommandBytes {
     }
     size_ = size;
   }
+  void clear_keep() {
+    if (heap_capacity_ > 4096) {
+      heap_.reset();
+      heap_capacity_ = 0;
+    }
+    size_ = 0;
+  }
   uint8_t* data() { return heap_ ? heap_.get() : inline_; }
   const uint8_t* data() const { return heap_ ? heap_.get() : inline_; }
   size_t size() const { return size_; }

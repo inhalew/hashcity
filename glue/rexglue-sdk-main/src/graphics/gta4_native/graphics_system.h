@@ -12,8 +12,9 @@
 #include "native_snapshot_resource.h"
 
 #include <array>
-#include <chrono>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <compare>
 #include <cstddef>
@@ -139,6 +140,35 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
                            size_t command_size, void* result, size_t result_size) override;
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  void FlushPipelineCache() override;
+
+#if defined(__ANDROID__)
+  struct OfflinePrecompileReport {
+    bool ok = false;
+    std::string error;
+    std::string driver_id;
+    uint32_t shaders_warmed = 0;
+    uint32_t shaders_total = 0;
+    uint32_t temporal_warmed = 0;
+    uint32_t pipelines_compiled = 0;
+    uint32_t recipes_loaded = 0;
+    uint64_t pipeline_cache_bytes = 0;
+    uint64_t elapsed_ms = 0;
+  };
+  struct OfflinePrecompileProgress {
+    std::atomic<int32_t> phase{0};
+    std::atomic<int32_t> done{0};
+    std::atomic<int32_t> total{0};
+    std::atomic<uint32_t> shaders_warmed{0};
+    std::atomic<uint32_t> pipelines_compiled{0};
+    std::atomic<uint32_t> recipes_total{0};
+    std::atomic<bool> cancel_requested{false};
+  };
+  static OfflinePrecompileReport RunOfflinePrecompile(
+      const std::filesystem::path& cache_root, const std::filesystem::path& resources_dir,
+      bool include_temporal, bool clear_old_driver_caches,
+      OfflinePrecompileProgress& progress);
+#endif
 
   void Shutdown() override;
 
@@ -304,6 +334,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     // attribution (string searches over both filenames); 0xFFFF: not computed.
     mutable uint16_t translucent_range_memo = 0xFFFF;
     mutable uint16_t shader_category_memo = 0xFFFF;
+    mutable uint32_t required_stream_mask_memo = 0;
+    // 0: uncomputed, 1: valid, 2: invalid layout (stream >= kVertexStreamCount).
+    mutable uint8_t required_stream_mask_state = 0;
   };
 
   struct NativePersistentBufferEntry;
@@ -479,30 +512,132 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     // User-provided so pool construction does not zero the whole ~3 KB
     // command before running the member initializers below.
     NativeCommand() {}
-    // Retirement re-initializes pooled commands in place: everything is
-    // destroyed and default-constructed again, except that the constant delta
-    // buffers keep a bounded capacity, so the next draw captured into this
-    // slot does not allocate them.
+    // Retirement re-initializes pooled commands in place while preserving vector
+    // allocations (bounded) and avoiding full destroy+construct over ~3 KB.
     void RecycleInPlace() {
-      constexpr size_t kKeptBytes = 1024;
-      const auto keep = [](auto& buffer) {
-        auto kept = std::move(buffer);
-        kept.clear();
-        if (kept.capacity() * sizeof(kept[0]) > kKeptBytes) kept = {};
-        return kept;
+      constexpr size_t kKeptBytes = 8192;
+      const auto clear_keep = [](auto& buffer) {
+        buffer.clear();
+        if (buffer.capacity() * sizeof(buffer[0]) > kKeptBytes) {
+          std::decay_t<decltype(buffer)> empty;
+          buffer.swap(empty);
+        }
       };
-      auto vertex_ranges = keep(shader_constant_delta.vertex_constants.ranges);
-      auto vertex_payload = keep(shader_constant_delta.vertex_constants.payload);
-      auto pixel_ranges = keep(shader_constant_delta.pixel_constants.ranges);
-      auto pixel_payload = keep(shader_constant_delta.pixel_constants.payload);
-      auto kept_pending_state = keep(pending_state);
-      std::destroy_at(this);
-      std::construct_at(this);
-      pending_state = std::move(kept_pending_state);
-      shader_constant_delta.vertex_constants.ranges = std::move(vertex_ranges);
-      shader_constant_delta.vertex_constants.payload = std::move(vertex_payload);
-      shader_constant_delta.pixel_constants.ranges = std::move(pixel_ranges);
-      shader_constant_delta.pixel_constants.payload = std::move(pixel_payload);
+      const auto drop_ptr = [](auto& sp) {
+        if (sp) sp.reset();
+      };
+
+      clear_keep(payload);
+      clear_keep(pending_state);
+      clear_keep(shader_constant_delta.vertex_constants.ranges);
+      clear_keep(shader_constant_delta.vertex_constants.payload);
+      shader_constant_delta.vertex_constants.complete_snapshot = false;
+      clear_keep(shader_constant_delta.pixel_constants.ranges);
+      clear_keep(shader_constant_delta.pixel_constants.payload);
+      shader_constant_delta.pixel_constants.complete_snapshot = false;
+      shader_constant_delta.booleans = {};
+      shader_constant_delta.booleans_present = false;
+      shader_constant_delta.compare_snapshot = false;
+
+      drop_ptr(shader_state);
+      drop_ptr(pipeline_state);
+      drop_ptr(index_buffer);
+      drop_ptr(environmental_data);
+      drop_ptr(fire_trace);
+      drop_ptr(bulb_trace);
+      drop_ptr(phone_trace);
+      drop_ptr(tv_trace);
+      drop_ptr(resolve_destination);
+      drop_ptr(depth_handoff_source);
+      drop_ptr(present_source);
+      drop_ptr(postfx_half_scene);
+      drop_ptr(temporal_instance);
+      drop_ptr(temporal_prefilter);
+      drop_ptr(synchronous);
+      drop_ptr(device_snapshot.storage);
+      drop_ptr(room_light_input_bindings);
+
+      for (uint32_t mask = populated_vertex_buffer_mask; mask; mask &= mask - 1) {
+        const uint32_t stream = uint32_t(std::countr_zero(mask));
+        if (stream < vertex_buffers.size() && vertex_buffers[stream]) {
+          vertex_buffers[stream].reset();
+        }
+      }
+      for (uint32_t mask = populated_texture_mask; mask; mask &= mask - 1) {
+        const uint32_t stage = uint32_t(std::countr_zero(mask));
+        if (stage < textures.size() && textures[stage]) {
+          textures[stage].reset();
+        }
+      }
+      for (uint32_t mask = used_texture_mask; mask; mask &= mask - 1) {
+        const uint32_t stage = uint32_t(std::countr_zero(mask));
+        if (stage < texture_fetches.size()) {
+          texture_fetches[stage] = {};
+        }
+      }
+
+      const bool had_bindings =
+          bindings_prepared || used_texture_mask || realized_image_mask || realized_sampler_mask;
+      type = CommandType::kPresent;
+      bindings_prepared = false;
+      temporal_composite_mode = 0;
+      split_postfx_applied = false;
+      render_phase = RenderPhase::kUnknown;
+      render_phase_object = 0;
+      used_texture_mask = 0;
+      populated_vertex_buffer_mask = 0;
+      populated_texture_mask = 0;
+      failed_texture_mask = 0;
+      realized_image_mask = 0;
+      realized_sampler_mask = 0;
+      guest_null_texture_mask = 0;
+      resolve_swap = UINT32_MAX;
+      temporal_scene_stage = UINT32_MAX;
+      bytes.clear_keep();
+      temporal_scene_binding = nullptr;
+      texture_inputs_signature = 0;
+      pipeline_memo_signature = 0;
+      vertex_constants_upload_hash = 0;
+      pixel_constants_upload_hash = 0;
+      vertex_constants_upload_bytes = 0;
+      pixel_constants_upload_bytes = 0;
+      worker_vertex_constants_offset = 0;
+      worker_pixel_constants_offset = 0;
+      worker_ring_serial = 0;
+      descriptor_page = UINT32_MAX;
+      descriptor_copy = 0;
+      image_descriptor_epoch = 0;
+      sampler_descriptor_epoch = 0;
+      cached_descriptor_epoch = 0;
+      environmental_data_hash = 0;
+      draw_descriptor_sets = {};
+      lighting = {};
+      light_trace_id = 0;
+      light_trace_technique = 0xFFFFFFFFu;
+      light_trace_mode = 0;
+      dirty_components = 0;
+      fixed_function_state = {};
+      if (had_bindings) {
+        texture_descriptor_indices = {};
+        sampler_descriptor_indices = {};
+        binding_realization = {};
+      }
+      captured_fixed_function_state_hash = 0;
+      recorded_fixed_function_state_hash = 0;
+      captured_vertex_constants_hash = 0;
+      captured_pixel_constants_hash = 0;
+      vertex_constants_hash = 0;
+      pixel_constants_hash = 0;
+      released_texture_generation = 0;
+      diagnostic_submit_sequence = 0;
+      diagnostic_producer_epoch = 0;
+      protected_generation_count = 0;
+      protected_generations_overflow = false;
+      protected_generations_collected = false;
+      gpu_pass_origin = {};
+      profile_transport = {};
+      snapshot_render_targets = {};
+      snapshot_depth_stencil = {};
     }
     // Layout: a command is ~3 KB and the recorder walks the frame's commands
     // several times, so it is bound by first touches. The small fields every
@@ -518,6 +653,8 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     RenderPhase render_phase = RenderPhase::kUnknown;
     uint32_t render_phase_object = 0;
     uint32_t used_texture_mask = 0;
+    uint32_t populated_vertex_buffer_mask = 0;
+    uint32_t populated_texture_mask = 0;
     uint32_t failed_texture_mask = 0;
     uint32_t realized_image_mask = 0;
     uint32_t realized_sampler_mask = 0;
@@ -1550,6 +1687,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   void StopNativePipelineCompiler();
   void ReplayNativePipelineRecipes();
   void LoadNativePipelineRecipes();
+  size_t ImportNativePipelineRecipesFile(const std::filesystem::path& path);
   VkPipeline PublishNativePipeline(const NativePipelineKey& key, VkPipeline pipeline,
                                     uint64_t compile_ticks);
   void RecordNativePipelineTiming(uint64_t compile_ticks, uint64_t wait_ticks = 0);
@@ -1881,8 +2019,12 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
                                      uint32_t user_pointer_stride = 0,
                                      bool primitive_restart_enable = false, bool prewarm = false);
   void TryPrewarmDrawPipeline(const NativeCommand& command);
+  bool GetRequiredVertexStreamMask(const NativePipelineState& state,
+                                   uint32_t& mask) const;
   bool GetRequiredVertexStreams(const NativePipelineState& state,
                                 std::array<bool, kVertexStreamCount>& required_streams) const;
+  void BindNativeIndexBuffer(VkCommandBuffer command_buffer, VkBuffer buffer, VkDeviceSize offset,
+                             VkIndexType index_type);
   bool UploadBufferResource(const std::shared_ptr<const NativeBufferResource>& resource,
                             VkCommandBuffer command_buffer, bool index_buffer, bool index32,
                             const NativePipelineState* vertex_state, uint32_t vertex_stream,
@@ -2840,6 +2982,24 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   uint32_t native_descriptor_capacity_ = 0;
   uint32_t native_sampler_descriptor_capacity_ = 0;
   bool null_images_initialized_ = false;
+
+  // Per-frame cvar snapshot populated once at RecordNativeFrame entry to avoid
+  // repeated cvar atomic/string lookups on every draw call.
+  struct FrameCvarSnapshot {
+    uint32_t debug_gpu_attribution = 0;
+    uint32_t trace_native_command_limit = 1;
+    double depth_bias_constant_scale = 1.0;
+    double depth_bias_slope_scale = 1.0;
+    bool dedupe_vertex_bindings = true;
+    bool partial_constant_upload = true;
+    bool validate_hot_caches = false;
+    bool worker_constant_ring_validate = false;
+    bool keep_draw_state = true;
+    bool skip_invisible_draws = true;
+    bool disable_dof = false;
+    bool trace_vector_fonts = false;
+    bool native_renderer_event_trace = false;
+  } frame_cvars_{};
 };
 
 }  // namespace rex::graphics::gta4_native

@@ -106,6 +106,9 @@ class IGraphicsSystem {
     (void)blocking;
   }
 
+  // Flush any newly compiled Vulkan pipelines to disk immediately (e.g. on Android background).
+  virtual void FlushPipelineCache() {}
+
   // One-shot convenience for callers that don't care about the split.
   X_STATUS Setup(runtime::FunctionDispatcher* function_dispatcher, KernelState* kernel_state,
                  ui::WindowedAppContext* app_context, bool with_presentation) {

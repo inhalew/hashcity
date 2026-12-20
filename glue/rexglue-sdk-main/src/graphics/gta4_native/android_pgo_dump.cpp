@@ -1,14 +1,16 @@
 // Profile-guided optimization for the gta4-native renderer, recording build only.
 // Android never runs atexit for an app process, so the counters are written
-// from a background thread every minute; each write replaces the file with
-// the cumulative counters of this process. Pull the .profraw files from the
-// app's files/pgo directory and merge them with llvm-profdata.
+// from a background thread every 30s; each write replaces the file with
+// the cumulative counters of this process. Pull the .profraw files from
+// $HOME/pgo (e.g. /sdcard/gtaiv/pgo) and merge them with llvm-profdata.
 #if defined(LIBERTY_PGO_GENERATE)
 
 #include <android/log.h>
 #include <sys/stat.h>
 
 #include <chrono>
+#include <cstdlib>
+#include <string>
 #include <thread>
 
 extern "C" int __llvm_profile_write_file(void);
@@ -18,14 +20,17 @@ namespace {
 
 struct PgoDumper {
   PgoDumper() {
-    constexpr const char* kDirectory = "/data/data/com.libertyrecomp/files/pgo";
-    mkdir(kDirectory, 0700);
-    __llvm_profile_set_filename("/data/data/com.libertyrecomp/files/pgo/rexgpu-%p.profraw");
+    const char* home = std::getenv("HOME");
+    std::string dir = (home && home[0]) ? std::string(home) + "/pgo" : "/sdcard/gtaiv/pgo";
+    mkdir(dir.c_str(), 0775);
+    static const auto* kPattern = new std::string(dir + "/rexgpu-%p.profraw");
+    __llvm_profile_set_filename(kPattern->c_str());
     std::thread([] {
       for (;;) {
-        std::this_thread::sleep_for(std::chrono::seconds(60));
+        std::this_thread::sleep_for(std::chrono::seconds(30));
         const int result = __llvm_profile_write_file();
-        __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "pgo: profile written (%d)", result);
+        __android_log_print(ANDROID_LOG_WARN, "HashCity", "pgo: rexgpu written (%d) to %s",
+                            result, kPattern->c_str());
       }
     }).detach();
   }

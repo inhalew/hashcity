@@ -1,8 +1,7 @@
 {
   global:
     JNI_OnLoad;
-    Java_com_libertyrecomp_DriverBridge_nativeInit;
-    Java_com_libertyrecomp_DriverBridge_nativeStatus;
+    Java_com_hashcity_DriverBridge_nativeInit;
     vkGetInstanceProcAddr;
     vkGetDeviceProcAddr;
     vkCreateInstance;
@@ -10,5 +9,12 @@
     vkEnumerateInstanceVersion;
     vkEnumerateInstanceExtensionProperties;
     vkEnumerateInstanceLayerProperties;
+    vkEnumerateDeviceExtensionProperties;
+    vkGetPhysicalDeviceFeatures;
+    vkGetPhysicalDeviceFeatures2;
+    vkGetPhysicalDeviceMemoryProperties;
+    vkGetPhysicalDeviceProperties;
+    vkGetPhysicalDeviceProperties2;
+    vkCreateBuffer;
   local: *;
 };

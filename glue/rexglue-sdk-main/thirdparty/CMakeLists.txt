@@ -30,7 +30,6 @@ endif()
 # Verify git submodules are initialized (only vendored ones)
 #=============================================================================
 set(REQUIRED_SUBMODULES
-    cli11
     libmspack
     FFmpeg
     tomlplusplus
@@ -42,13 +41,17 @@ set(REQUIRED_SUBMODULES
     utfcpp
     imgui
     sdl3
+    cli11
 )
 
 if(REXGLUE_USE_VULKAN)
     list(APPEND REQUIRED_SUBMODULES
         volk vulkan-headers vulkan-memory-allocator
-        spirv-headers spirv-tools glslang
+        spirv-headers spirv-tools
     )
+    if(REXGLUE_BUILD_XENOS_GPU)
+        list(APPEND REQUIRED_SUBMODULES glslang)
+    endif()
 endif()
 
 
@@ -261,7 +264,11 @@ else()
     set(SDL_STATIC ON CACHE BOOL "" FORCE)
 endif()
 set(SDL_TEST OFF CACHE BOOL "" FORCE)
-set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "" FORCE)
+if(ANDROID)
+    set(SDL_UNIX_CONSOLE_BUILD OFF CACHE BOOL "" FORCE)
+else()
+    set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "" FORCE)
+endif()
 
 # Video provides the windowing/event layer; presenters create their own
 # D3D12/Vulkan surfaces from native handles, so SDL_RENDER stays off.
@@ -284,7 +291,7 @@ set(SDL_FILE OFF CACHE BOOL "" FORCE)
 set(SDL_MISC OFF CACHE BOOL "" FORCE)
 # File dialogs: Linux consumers rely on SDL's xdg-desktop-portal/zenity
 # backends; Windows apps use IFileOpenDialog directly, so keep it off there.
-if(WIN32)
+if(WIN32 OR ANDROID)
     set(SDL_DIALOG OFF CACHE BOOL "" FORCE)
 else()
     set(SDL_DIALOG ON CACHE BOOL "" FORCE)
@@ -332,30 +339,38 @@ if(REXGLUE_USE_VULKAN)
     set(SPIRV_HEADERS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     add_subdirectory(spirv-headers)
 
-    # SPIRV-Tools
-    set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
-    set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
-    set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
-    set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
-    add_subdirectory(spirv-tools)
-    target_compile_options(SPIRV-Tools-static PRIVATE -w)
+    if(REXGLUE_BUILD_XENOS_GPU)
+        # SPIRV-Tools
+        set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+        set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+        set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+        set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
+        add_subdirectory(spirv-tools)
+        target_compile_options(SPIRV-Tools-static PRIVATE -w)
 
-    # glslang/SPIRV - SPIR-V code generation for shader translation
-    set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
-    set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
-    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
-    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
-    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-    set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
-    # Enable RTTI for spv::Builder inheritance in SpirvBuilder
-    set(ENABLE_RTTI ON CACHE BOOL "" FORCE)
+        # glslang/SPIRV - SPIR-V code generation for shader translation
+        set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+        set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+        set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+        set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+        set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+        set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
+        # Enable RTTI for spv::Builder inheritance in SpirvBuilder
+        set(ENABLE_RTTI ON CACHE BOOL "" FORCE)
 
-    # Set policy minimum for older glslang versions with outdated cmake_minimum_required
-    set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
-    add_subdirectory(glslang)
-    # Create alias for older glslang versions that don't provide it
-    if(NOT TARGET glslang::SPIRV)
-        add_library(glslang::SPIRV ALIAS SPIRV)
+        # Set policy minimum for older glslang versions with outdated cmake_minimum_required
+        set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+        add_subdirectory(glslang)
+        # Create alias for older glslang versions that don't provide it
+        if(NOT TARGET glslang::SPIRV)
+            add_library(glslang::SPIRV ALIAS SPIRV)
+        endif()
+    else()
+        # SpirvToolsContext loads libSPIRV-Tools-shared dynamically via dlopen;
+        # when rexgpu-xenos is omitted, only the SPIRV-Tools headers are needed.
+        add_library(SPIRV-Tools-headers INTERFACE)
+        target_include_directories(SPIRV-Tools-headers SYSTEM INTERFACE
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/spirv-tools/include>)
     endif()
 endif()
 

@@ -5,7 +5,11 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 SECONDS_TOTAL="${1:-10}"
-LAYER=$(adbs shell dumpsys SurfaceFlinger --list | tr -d '\r' | grep -E "^SurfaceView\[$PKG/.*\(BLAST\)" | head -1)
+_sf_list="$(adbs shell dumpsys SurfaceFlinger --list | tr -d '\r')"
+LAYER=$(printf '%s\n' "$_sf_list" | sed -n "s/^RequestedLayerState{\([^[:space:]]* SurfaceView\[$PKG\/[^[:space:]]*(BLAST)#[0-9]*\).*/\1/p" | head -1)
+if [ -z "$LAYER" ]; then
+  LAYER=$(printf '%s\n' "$_sf_list" | grep -E "^SurfaceView\[$PKG/.*\(BLAST\)" | head -1)
+fi
 [ -n "$LAYER" ] || { echo "game surface not found - is the game in the foreground?"; exit 1; }
 OUT="$(mktemp)"
 adbs shell "dumpsys SurfaceFlinger --latency-clear '$LAYER'" >/dev/null
@@ -13,7 +17,7 @@ for _ in $(seq "$SECONDS_TOTAL"); do
   sleep 1
   adbs shell "dumpsys SurfaceFlinger --latency '$LAYER'" | tr -d '\r' >> "$OUT"
 done
-python - "$(winpath "$OUT")" <<'EOF'
+python3 - "$(winpath "$OUT")" <<'EOF'
 import sys
 present = set()
 for line in open(sys.argv[1]):

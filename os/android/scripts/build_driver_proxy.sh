@@ -4,10 +4,17 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 OUT="$REPO/out/build/android-driver-proxy"
+EXTRA_CMAKE_ARGS=()
+if [ "${USE_CCACHE:-1}" = "1" ] && command -v ccache >/dev/null 2>&1; then
+  export CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"
+  export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-3G}"
+  EXTRA_CMAKE_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+fi
 cmake -S "$APP_DIR/native" -B "$OUT" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_static \
-  -DCMAKE_BUILD_TYPE=Release
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
+  -DCMAKE_BUILD_TYPE=Release \
+  "${EXTRA_CMAKE_ARGS[@]}"
 cmake --build "$OUT"
 mkdir -p "$JNILIBS"
 for lib in libvulkan.so libmain_hook.so libhook_impl.so libc11_threads_compat.so; do

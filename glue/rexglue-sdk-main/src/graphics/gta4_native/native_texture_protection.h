@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -20,7 +21,14 @@ void VisitNativeCommandTextureGenerations(const Command& command, Visitor&& visi
   texture(command.depth_handoff_source);
   texture(command.present_source);
   texture(command.postfx_half_scene);
-  for (const auto& resource : command.textures) texture(resource);
+  if constexpr (requires { command.populated_texture_mask; }) {
+    for (uint32_t mask = command.populated_texture_mask; mask; mask &= mask - 1) {
+      const uint32_t stage = static_cast<uint32_t>(std::countr_zero(mask));
+      if (stage < command.textures.size()) texture(command.textures[stage]);
+    }
+  } else {
+    for (const auto& resource : command.textures) texture(resource);
+  }
 }
 
 // Queue lock owns this index. Counts are logical references, not shared_ptrs or

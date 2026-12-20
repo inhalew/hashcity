@@ -47,6 +47,12 @@
 
 #if REX_PLATFORM_ANDROID
 #include <android/log.h>
+extern "C" void liberty_android_flush_benchmark_report(const char* upscaler, const char* aa_mode,
+                                                       uint32_t fps_limit);
+extern "C" void liberty_android_start_map_prewarm(const char* game_root);
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -55,9 +61,29 @@
 #include <dlfcn.h>
 #include <fstream>
 #include <sched.h>
-#include <sstream>
 #include <thread>
 #include <unordered_map>
+
+namespace {
+
+uint32_t DefaultAndroidFrameLimit() {
+  if (FILE* file = std::fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r")) {
+    char model[128]{};
+    const size_t n = std::fread(model, 1, sizeof(model) - 1, file);
+    std::fclose(file);
+    model[n] = '\0';
+    for (size_t i = 0; model[i]; ++i) {
+      if (model[i] >= '6' && model[i] <= '9' && model[i + 1] >= '0' && model[i + 1] <= '9' &&
+          model[i + 2] >= '0' && model[i + 2] <= '9') {
+        const int gen = model[i] - '0';
+        return gen >= 7 ? 60u : 30u;
+      }
+    }
+  }
+  return 30u;
+}
+
+}  // namespace
 #endif
 
 REXCVAR_DEFINE_STRING(gta4_multiplayer_backend, "community", "GTA IV/Multiplayer",
@@ -68,7 +94,7 @@ REXCVAR_DEFINE_STRING(gta4_community_url, "http://127.0.0.1:8080", "GTA IV/Multi
                       "Community session service base URL")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_player_name, "Player", "GTA IV/Multiplayer",
-                      "Anonymous LibertyRecomp player name")
+                      "Anonymous HashCity player name")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_relay_policy, "auto", "GTA IV/Multiplayer",
                       "Peer route policy: auto, direct_only, or relay_only")
@@ -104,9 +130,16 @@ REXCVAR_DEFINE_BOOL(gta4_diagnostics_skip_user_music, false, "GTA IV/Diagnostics
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 GTA4App::GTA4App(rex::ui::WindowedAppContext& context)
-    : ReXApp(context, "Liberty Recompiled", PPCImageConfig) {}
+    : ReXApp(context, "HashCity", PPCImageConfig) {}
 
-GTA4App::~GTA4App() = default;
+GTA4App::~GTA4App() {
+  if (achievement_sync_worker_.joinable()) {
+    achievement_sync_worker_.detach();
+  }
+  if (title_profile_sync_worker_.joinable()) {
+    title_profile_sync_worker_.detach();
+  }
+}
 
 REXCVAR_DEFINE_STRING(gta4_aspect_ratio, "auto", "GTA IV/Graphics/Display",
                       "Render aspect: auto follows the display; fixed ratios fit without stretching")
@@ -115,11 +148,17 @@ REXCVAR_DEFINE_STRING(gta4_aspect_ratio, "auto", "GTA IV/Graphics/Display",
 REXCVAR_DEFINE_STRING(gta4_present_mode, "vsync", "GTA IV/Graphics/Display",
                       "Vertical sync: vsync is On; immediate is Off; auto/mailbox are legacy modes")
     .allowed({"auto", "vsync", "fifo", "mailbox", "immediate"});
-// Android: 30 FPS with VSync divides the 60 Hz panel evenly.
-REXCVAR_DEFINE_UINT32(gta4_frame_limit, REX_PLATFORM_ANDROID ? 30 : 60, "GTA IV/Graphics/Display",
+#if REX_PLATFORM_ANDROID
+REXCVAR_DEFINE_UINT32(gta4_frame_limit, DefaultAndroidFrameLimit(), "GTA IV/Graphics/Display",
                       "Maximum game and host presentation rate: 0 is unlocked; caps are 30, 40, 60, and "
                       "120 FPS")
     .allowed({"0", "30", "40", "60", "120"});
+#else
+REXCVAR_DEFINE_UINT32(gta4_frame_limit, 60, "GTA IV/Graphics/Display",
+                      "Maximum game and host presentation rate: 0 is unlocked; caps are 30, 40, 60, and "
+                      "120 FPS")
+    .allowed({"0", "30", "40", "60", "120"});
+#endif
 REXCVAR_DEFINE_STRING(gta4_native_hdr_mode, "off", "GTA IV/Graphics/HDR",
                       "HDR output: off, scRGB, or Auto HDR")
     .allowed({"off", "scrgb", "auto_hdr"});
@@ -188,7 +227,7 @@ REXCVAR_DEFINE_STRING(gta4_reflection_capture_distance, "original",
                       "Exterior environment capture distance: near (20), original (40), extended (60), or "
                       "far (80)")
     .allowed({"near", "original", "extended", "far"});
-REXCVAR_DEFINE_STRING(gta4_native_anti_aliasing, REX_PLATFORM_ANDROID ? "fxaa" : "smaa",
+REXCVAR_DEFINE_STRING(gta4_native_anti_aliasing, "smaa",
                       "GTA IV/Graphics/Anti-Aliasing",
                       "Anti-aliasing: off, fxaa, smaa, deferred MSAA, or even-factor SSAA")
     // `spatial` remains loadable as a deprecated compatibility alias. It is
@@ -210,8 +249,8 @@ REXCVAR_DEFINE_STRING(gta4_native_smaa_quality, "high", "GTA IV/Graphics/Anti-Al
                       "SMAA 1x preset: low, medium, high, or ultra")
     .allowed({"low", "medium", "high", "ultra"});
 REXCVAR_DEFINE_STRING(gta4_native_upscaler, "native", "GTA IV/Graphics/Upscaling",
-                      "Output upscaler: native, fsr1, MetalFX, FSR 3.1, or DLSS; temporal modes require backend support")
-    .allowed({"native", "fsr1", "metalfx", "fsr3", "dlss"})
+                      "Output upscaler: native, cas, fsr1, MetalFX, FSR 3.1, or DLSS; temporal modes require backend support")
+    .allowed({"native", "cas", "fsr1", "metalfx", "fsr3", "dlss"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_temporal_upscaler_quality, "quality", "GTA IV/Graphics/Upscaling",
                       "FSR 3.1/DLSS preset; dimensions come from the active provider")
@@ -224,6 +263,10 @@ REXCVAR_DEFINE_STRING(gta4_fsr1_quality, "quality", "GTA IV/Graphics/Upscaling",
 REXCVAR_DEFINE_DOUBLE(gta4_fsr1_sharpness_reduction, 0.2, "GTA IV/Graphics/Upscaling",
                       "FSR 1 RCAS sharpness reduction in stops")
     .range(0.0, 2.0)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(gta4_cas_sharpness, 0.45, "GTA IV/Graphics/Upscaling",
+                      "AMD CAS additional sharpness in [0.0, 1.0]")
+    .range(0.0, 1.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // Keep the authored resident LOD hierarchy by default. Forcing LOD0 at every
 // distance bypasses transitions as soon as a new drawable becomes resident.
@@ -754,14 +797,17 @@ void GTA4App::OnPreSetup(rex::RuntimeConfig& config) {
       rex::graphics::gta4_native::UsesSceneSupersampling(
           rex::graphics::gta4_native::GetActiveAntiAliasingMode());
   const bool fsr1_requested = REXCVAR_GET(gta4_native_upscaler) == "fsr1";
+  const bool cas_requested = REXCVAR_GET(gta4_native_upscaler) == "cas";
   const bool use_fsr1 = fsr1_requested && !ssaa_active;
+  const bool use_cas = cas_requested && !ssaa_active;
   if (fsr1_requested && ssaa_active) {
     REXLOG_ERROR(
         "GTA4AAPolicy owner=startup event=reject-upscaler upscaler=fsr1 aa={} "
         "reason=ssaa-renders-above-output-resolution",
         rex::graphics::gta4_native::GetActiveAntiAliasingModeName());
   }
-  REXCVAR_SET(present_effect, use_fsr1 ? "fsr" : "bilinear");
+  REXCVAR_SET(present_effect, use_fsr1 ? "fsr" : (use_cas ? "cas" : "bilinear"));
+  REXCVAR_SET(present_cas_additional_sharpness, REXCVAR_GET(gta4_cas_sharpness));
   REXCVAR_SET(present_fsr_sharpness_reduction, REXCVAR_GET(gta4_fsr1_sharpness_reduction));
   REXLOG_INFO(
       "GTA IV native image quality: aa={} upscaler={} fsr1-quality={} "
@@ -804,12 +850,18 @@ void GTA4App::OnPreSetup(rex::RuntimeConfig& config) {
     const auto device = voice_device.lock();
     return device && device->capture_available();
   };
+#if REX_PLATFORM_ANDROID
+  const auto prewarm_game_root =
+      !liberty_root_.empty() ? (liberty_root_ / "game")
+                             : (rex::filesystem::GetUserFolder() / "HashCity" / "game");
+  liberty_android_start_map_prewarm(prewarm_game_root.c_str());
+#endif
 }
 
 #if REX_PLATFORM_ANDROID
-// Off by default: on the Adreno 650 handheld it made the pinned threads faster
-// but not the frame rate (the GPU and the recorder bound it).
-REXCVAR_DEFINE_BOOL(android_pin_hot_threads, false, "GTA IV/Performance",
+// Keep hot guest + renderer threads off weak little cores on big.LITTLE SoCs
+// while letting them schedule freely across all prime + performance cores.
+REXCVAR_DEFINE_BOOL(android_pin_hot_threads, true, "GTA IV/Performance",
                     "Keep the busiest threads (renderer stages, game logic) on the big CPU cores");
 
 REXCVAR_DEFINE_BOOL(android_gpu_turbo, false, "GTA IV/Performance",
@@ -840,18 +892,44 @@ void ApplyGpuTurbo(bool turbo) {
   if (fd < 0) return;
   const int result = ioctl(fd, _IOW(0x09, 0x32, KgslSetProperty), &property);
   close(fd);
-  __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "gpu-turbo: %s (%s)",
+  __android_log_print(ANDROID_LOG_WARN, "HashCity", "gpu-turbo: %s (%s)",
                       turbo ? "on" : "off", result == 0 ? "applied" : "refused");
 }
 
+// Discover one representative CPU index per distinct cpufreq policy/max-freq cluster
+// so thermal logging works across 4+4, 1+3+4, 1+5+2, 2+6 (8 Elite), and 10-core SoCs.
+std::vector<int> DiscoverClusterSampleCpus() {
+  std::vector<int> reps;
+  std::vector<uint64_t> seen_freqs;
+  const int limit = std::min<int>(CPU_SETSIZE, 32);
+  for (int cpu = 0; cpu < limit; ++cpu) {
+    char path[96];
+    std::snprintf(path, sizeof(path),
+                  "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+    uint64_t freq = 0;
+    if (FILE* file = std::fopen(path, "r")) {
+      unsigned long long raw = 0;
+      if (std::fscanf(file, "%llu", &raw) == 1) freq = raw;
+      std::fclose(file);
+    }
+    if (freq == 0) continue;
+    if (std::find(seen_freqs.begin(), seen_freqs.end(), freq) == seen_freqs.end()) {
+      seen_freqs.push_back(freq);
+      reps.push_back(cpu);
+    }
+  }
+  if (reps.empty()) reps = {0};
+  return reps;
+}
+
 // Handhelds throttle the GPU on junction temperature, and the frame rate then
-// follows its clock ceiling, not the scene (seen in skate3-android). Logging
-// the kgsl and cpufreq state shows whether a slower session is the device
-// heating up rather than the game.
+// follows its clock ceiling, not the scene. Logging the kgsl and cpufreq state
+// shows whether a slower session is the device heating up rather than the game.
 void StartThermalLog() {
   std::thread([] {
     bool turbo = REXCVAR_GET(android_gpu_turbo);
     ApplyGpuTurbo(turbo);
+    const std::vector<int> cluster_cpus = DiscoverClusterSampleCpus();
     const auto read = [](const char* path) {
       std::ifstream file(path);
       std::string value;
@@ -867,15 +945,13 @@ void StartThermalLog() {
       if (!REXCVAR_GET(android_thermal_log)) continue;
       const std::string kgsl = "/sys/class/kgsl/kgsl-3d0/";
       std::string cpu_limits;
-      for (int cpu : {0, 4, 7}) {
-        cpu_limits += read(("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+      for (size_t i = 0; i < cluster_cpus.size(); ++i) {
+        if (i) cpu_limits += "/";
+        cpu_limits += read(("/sys/devices/system/cpu/cpu" + std::to_string(cluster_cpus[i]) +
                             "/cpufreq/scaling_max_freq").c_str());
-        cpu_limits += cpu == 7 ? "" : "/";
       }
-      // Guest threads spinning on yields (pinyon-shift found a title loop that
-      // gave up after 1000 of them, which return at once on the host).
       const std::string yields = rex::kernel::xboxkrnl::TakeYieldCountSummary(4);
-      __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+      __android_log_print(ANDROID_LOG_WARN, "HashCity",
                           "thermal: gpu-level=%s gpu-max=%s gpu-clk=%s gpu-busy=%s gpu-temp=%s "
                           "cpu-max-khz=%s yields/spins-5s=%s",
                           read((kgsl + "thermal_pwrlevel").c_str()).c_str(),
@@ -888,84 +964,230 @@ void StartThermalLog() {
   }).detach();
 }
 
-// The scheduler often places the renderer's pipeline stages and the game
-// threads on the little cores for a while, and the slowest stage holds up the
-// others. Once a second the busiest threads (at most one per big core) are
-// limited to the big cores; the rest keep every core.
+// Give the N hottest non-audio threads each their own dedicated fastest core
+// (prime first, then big cores) while isolating lighter/background/spinner
+// threads on the remaining cores so hot threads never collide on the same core.
 void StartHotThreadPinning() {
   std::thread([] {
-    std::vector<uint64_t> max_frequency;
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-      std::ifstream file("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
-                         "/cpufreq/cpuinfo_max_freq");
+    std::vector<std::pair<int, uint64_t>> cpu_freqs;
+    const int limit = std::min<int>(CPU_SETSIZE, 32);
+    for (int cpu = 0; cpu < limit; ++cpu) {
+      char path[96];
+      std::snprintf(path, sizeof(path),
+                    "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
       uint64_t frequency = 0;
-      if (!(file >> frequency)) break;
-      max_frequency.push_back(frequency);
-    }
-    if (max_frequency.empty()) return;
-    const uint64_t slowest = *std::min_element(max_frequency.begin(), max_frequency.end());
-    cpu_set_t big{}, all{};
-    size_t big_count = 0;
-    for (size_t cpu = 0; cpu < max_frequency.size(); ++cpu) {
-      CPU_SET(cpu, &all);
-      if (max_frequency[cpu] > slowest) {
-        CPU_SET(cpu, &big);
-        ++big_count;
+      if (FILE* file = std::fopen(path, "r")) {
+        unsigned long long raw = 0;
+        if (std::fscanf(file, "%llu", &raw) == 1) frequency = raw;
+        std::fclose(file);
       }
+      if (frequency > 0) cpu_freqs.emplace_back(cpu, frequency);
     }
-    if (!big_count) return;  // No big.LITTLE.
+    if (cpu_freqs.size() < 4) return;
+    uint64_t slowest = cpu_freqs[0].second;
+    uint64_t fastest = cpu_freqs[0].second;
+    for (const auto& [cpu, freq] : cpu_freqs) {
+      slowest = std::min(slowest, freq);
+      fastest = std::max(fastest, freq);
+    }
+    // Bail out if SELinux blocked cpufreq or all cores are identical.
+    if (fastest <= slowest) return;
 
-    // CPU ticks (100 Hz) per second a thread needs to be pinned, or to stay.
-    constexpr uint64_t kPinTicks = 30, kKeepTicks = 20;
+    std::vector<int> cores;
+    cores.reserve(cpu_freqs.size());
+    size_t big_count = 0;
+    for (const auto& [cpu, freq] : cpu_freqs) {
+      cores.push_back(cpu);
+      if (freq > slowest) ++big_count;
+    }
+    if (big_count < 2) return;
+    std::stable_sort(cores.begin(), cores.end(), [&](int a, int b) {
+      uint64_t fa = 0, fb = 0;
+      for (const auto& [c, f] : cpu_freqs) {
+        if (c == a) fa = f;
+        if (c == b) fb = f;
+      }
+      return fa > fb;
+    });
+    // Works across 2+6 (SD 8 Elite), 1+3+4 (SD 855-888), 1+2+2+3 (8 Gen 2), 1+5+2 (8 Gen 3).
+    const size_t dedicated_count =
+        big_count >= 4 ? std::min<size_t>(4, big_count - 2) : std::min<size_t>(2, big_count);
+    if (!dedicated_count || dedicated_count >= cores.size()) return;
+
+    cpu_set_t all{}, rest{};
+    CPU_ZERO(&all);
+    CPU_ZERO(&rest);
+    for (size_t i = 0; i < cores.size(); ++i) {
+      CPU_SET(cores[i], &all);
+      if (i >= dedicated_count) CPU_SET(cores[i], &rest);
+    }
+    std::vector<cpu_set_t> slot_masks(dedicated_count);
+    for (size_t s = 0; s < dedicated_count; ++s) {
+      CPU_ZERO(&slot_masks[s]);
+      CPU_SET(cores[s], &slot_masks[s]);
+    }
+
+    // CPU ticks (100 Hz) per 1.5s interval a thread needs to be dedicated or stay.
+    constexpr uint64_t kPinTicks = 24, kKeepTicks = 14;
     std::unordered_map<pid_t, uint64_t> last_ticks;
-    std::unordered_set<pid_t> pinned;
+    std::unordered_map<pid_t, int> applied_mask;  // -2 = all, -1 = rest, >=0 = dedicated slot
+    std::vector<pid_t> slots(dedicated_count, 0);
     const auto set_affinity = [](pid_t tid, const cpu_set_t& set) {
       sched_setaffinity(tid, sizeof(set), &set);
     };
+    const auto release_all = [&] {
+      for (auto& [tid, state] : applied_mask) {
+        if (state != -2) set_affinity(tid, all);
+      }
+      applied_mask.clear();
+      std::fill(slots.begin(), slots.end(), 0);
+    };
     for (;;) {
-      std::this_thread::sleep_for(std::chrono::seconds(1));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
       if (!REXCVAR_GET(android_pin_hot_threads)) {
-        for (pid_t tid : pinned) set_affinity(tid, all);
-        pinned.clear();
+        release_all();
         last_ticks.clear();
         continue;
       }
-      std::vector<std::pair<uint64_t, pid_t>> busy;
       std::unordered_map<pid_t, uint64_t> ticks;
+      std::unordered_map<pid_t, uint64_t> deltas;
+      std::unordered_set<pid_t> live_tids;
+      std::vector<pid_t> audio_tids;
+      std::vector<pid_t> bg_tids;
       if (DIR* tasks = opendir("/proc/self/task")) {
         while (const dirent* entry = readdir(tasks)) {
           if (!std::isdigit(static_cast<unsigned char>(entry->d_name[0]))) continue;
           const pid_t tid = pid_t(std::atoi(entry->d_name));
-          std::ifstream stat_file(std::string("/proc/self/task/") + entry->d_name + "/stat");
-          std::string stat((std::istreambuf_iterator<char>(stat_file)), {});
-          const size_t name_end = stat.rfind(')');
-          if (name_end == std::string::npos) continue;
-          // Fields after the name start at 3 (state); utime is 14, stime 15.
-          std::istringstream fields(stat.substr(name_end + 2));
-          std::string field;
-          uint64_t utime = 0, stime = 0;
-          for (int index = 3; index <= 15 && fields >> field; ++index) {
-            if (index == 14) utime = std::strtoull(field.c_str(), nullptr, 10);
-            if (index == 15) stime = std::strtoull(field.c_str(), nullptr, 10);
+          live_tids.insert(tid);
+          char stat_path[64];
+          std::snprintf(stat_path, sizeof(stat_path), "/proc/self/task/%d/stat", tid);
+          FILE* stat_file = std::fopen(stat_path, "r");
+          if (!stat_file) continue;
+          char buffer[512];
+          const size_t len = std::fread(buffer, 1, sizeof(buffer) - 1, stat_file);
+          std::fclose(stat_file);
+          buffer[len] = '\0';
+          const char* name_end = std::strrchr(buffer, ')');
+          if (!name_end) continue;
+          unsigned long long utime = 0, stime = 0;
+          long nice_val = 0, policy = 0;
+          int field = 2;
+          for (const char* c = name_end + 1; *c && field < 41; ++c) {
+            if (*c == ' ') {
+              ++field;
+              if (field == 14) utime = std::strtoull(c + 1, nullptr, 10);
+              else if (field == 15) stime = std::strtoull(c + 1, nullptr, 10);
+              else if (field == 19) nice_val = std::strtol(c + 1, nullptr, 10);
+              else if (field == 41) policy = std::strtol(c + 1, nullptr, 10);
+            }
           }
-          ticks[tid] = utime + stime;
+          // Leave realtime / audio threads free across all cores, and keep
+          // nice>0 background workers (e.g. GtaPipeComp) off dedicated pins.
+          if (nice_val <= -16 || policy == 1 || policy == 2) {
+            audio_tids.push_back(tid);
+            continue;
+          }
+          if (nice_val > 0) {
+            bg_tids.push_back(tid);
+            continue;
+          }
+          const uint64_t total = utime + stime;
+          ticks[tid] = total;
           const auto last = last_ticks.find(tid);
-          if (last != last_ticks.end()) busy.emplace_back(utime + stime - last->second, tid);
+          if (last != last_ticks.end() && total >= last->second) {
+            deltas.emplace(tid, total - last->second);
+          }
         }
         closedir(tasks);
       }
       last_ticks = std::move(ticks);
-      std::sort(busy.begin(), busy.end(), std::greater<>());
-      std::unordered_set<pid_t> hot;
-      for (const auto& [delta, tid] : busy) {
-        if (hot.size() == big_count) break;
-        if (delta >= kPinTicks || (delta >= kKeepTicks && pinned.contains(tid))) hot.insert(tid);
+
+      // Keep existing dedicated occupants unless dead or cooled below kKeepTicks.
+      std::unordered_set<pid_t> active_dedicated;
+      for (size_t s = 0; s < dedicated_count; ++s) {
+        const pid_t tid = slots[s];
+        if (!tid) continue;
+        const auto it = deltas.find(tid);
+        if (it == deltas.end() || it->second < kKeepTicks) {
+          slots[s] = 0;
+        } else {
+          active_dedicated.insert(tid);
+        }
       }
-      for (pid_t tid : pinned)
-        if (!hot.contains(tid) && last_ticks.contains(tid)) set_affinity(tid, all);
-      for (pid_t tid : hot)
-        if (!pinned.contains(tid)) set_affinity(tid, big);
-      pinned = std::move(hot);
+
+      std::vector<std::pair<uint64_t, pid_t>> candidates;
+      for (const auto& [tid, delta] : deltas) {
+        if (delta >= kPinTicks && !active_dedicated.contains(tid)) {
+          candidates.emplace_back(delta, tid);
+        }
+      }
+      std::sort(candidates.begin(), candidates.end(), std::greater<>());
+
+      size_t cand_idx = 0;
+      for (size_t s = 0; s < dedicated_count && cand_idx < candidates.size(); ++s) {
+        if (!slots[s]) {
+          slots[s] = candidates[cand_idx++].second;
+        }
+      }
+      // Replace the weakest occupied slot only if an unassigned thread exceeds it by >25%.
+      while (cand_idx < candidates.size()) {
+        const auto [cand_delta, cand_tid] = candidates[cand_idx++];
+        size_t weakest_slot = dedicated_count;
+        uint64_t weakest_delta = cand_delta;
+        for (size_t s = 0; s < dedicated_count; ++s) {
+          const auto it = deltas.find(slots[s]);
+          const uint64_t d = it != deltas.end() ? it->second : 0;
+          if (d < weakest_delta) {
+            weakest_delta = d;
+            weakest_slot = s;
+          }
+        }
+        if (weakest_slot < dedicated_count && cand_delta * 4 > weakest_delta * 5) {
+          slots[weakest_slot] = cand_tid;
+        } else {
+          break;
+        }
+      }
+
+      std::unordered_map<pid_t, size_t> tid_to_slot;
+      for (size_t s = 0; s < dedicated_count; ++s) {
+        if (slots[s]) tid_to_slot.emplace(slots[s], s);
+      }
+      const bool any_dedicated = !tid_to_slot.empty();
+
+      std::erase_if(applied_mask, [&](const auto& entry) { return !live_tids.contains(entry.first); });
+      for (pid_t tid : audio_tids) {
+        auto [it, inserted] = applied_mask.try_emplace(tid, -2);
+        if (!inserted && it->second != -2) {
+          set_affinity(tid, all);
+          it->second = -2;
+        }
+      }
+      for (pid_t tid : bg_tids) {
+        const int target_state = any_dedicated ? -1 : -2;
+        auto it = applied_mask.find(tid);
+        if (it == applied_mask.end() || it->second != target_state) {
+          set_affinity(tid, target_state == -1 ? rest : all);
+          applied_mask[tid] = target_state;
+        }
+      }
+      for (const auto& [tid, delta] : deltas) {
+        (void)delta;
+        const auto slot_it = tid_to_slot.find(tid);
+        const int target_state = slot_it != tid_to_slot.end() ? int(slot_it->second)
+                                                               : (any_dedicated ? -1 : -2);
+        auto it = applied_mask.find(tid);
+        if (it == applied_mask.end() || it->second != target_state) {
+          if (target_state >= 0) {
+            set_affinity(tid, slot_masks[size_t(target_state)]);
+          } else if (target_state == -1) {
+            set_affinity(tid, rest);
+          } else {
+            set_affinity(tid, all);
+          }
+          applied_mask[tid] = target_state;
+        }
+      }
     }
   }).detach();
 }
@@ -1003,12 +1225,13 @@ void StartLiveCvarWatcher(std::filesystem::path path) {
               plugin ? reinterpret_cast<StartFn>(dlsym(plugin, "rex_gta4_native_profile_start"))
                      : nullptr;
           const bool started = start_fn && start_fn();
-          __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "live profile capture %s",
+          if (plugin) dlclose(plugin);
+          __android_log_print(ANDROID_LOG_WARN, "HashCity", "live profile capture %s",
                               started ? "armed" : "unavailable");
           continue;
         }
         const bool ok = rex::cvar::SetFlagByName(name, value);
-        __android_log_print(ok ? ANDROID_LOG_WARN : ANDROID_LOG_ERROR, "LibertyRecomp",
+        __android_log_print(ok ? ANDROID_LOG_WARN : ANDROID_LOG_ERROR, "HashCity",
                             "live-cvar %s=%s %s", name.c_str(), value.c_str(),
                             ok ? "applied" : "rejected");
       }
@@ -1368,7 +1591,41 @@ bool GTA4App::RequiresSynchronizedInitialThreadResume() const {
 bool GTA4App::OnWindowCloseRequested() {
   gta4::streaming::FinishTrace();
   (void)gta4::input::FlushContextTouchSettings();
+  if (auto* graphics_system = runtime() ? runtime()->graphics_system() : nullptr) {
+    graphics_system->FlushPipelineCache();
+  }
+#if REX_PLATFORM_ANDROID
+  liberty_android_flush_benchmark_report(REXCVAR_GET(gta4_native_upscaler).c_str(),
+                                         REXCVAR_GET(gta4_native_anti_aliasing).c_str(),
+                                         REXCVAR_GET(gta4_frame_limit));
+#endif
   return true;
+}
+
+void GTA4App::OnWindowMinimized() {
+  (void)gta4::input::FlushContextTouchSettings();
+  if (auto* graphics_system = runtime() ? runtime()->graphics_system() : nullptr) {
+    graphics_system->FlushPipelineCache();
+  }
+#if REX_PLATFORM_ANDROID
+  liberty_android_flush_benchmark_report(REXCVAR_GET(gta4_native_upscaler).c_str(),
+                                         REXCVAR_GET(gta4_native_anti_aliasing).c_str(),
+                                         REXCVAR_GET(gta4_frame_limit));
+#endif
+}
+
+void GTA4App::OnWindowFocusChanged(bool focused) {
+  if (!focused) {
+    (void)gta4::input::FlushContextTouchSettings();
+    if (auto* graphics_system = runtime() ? runtime()->graphics_system() : nullptr) {
+      graphics_system->FlushPipelineCache();
+    }
+#if REX_PLATFORM_ANDROID
+    liberty_android_flush_benchmark_report(REXCVAR_GET(gta4_native_upscaler).c_str(),
+                                           REXCVAR_GET(gta4_native_anti_aliasing).c_str(),
+                                           REXCVAR_GET(gta4_frame_limit));
+#endif
+  }
 }
 
 void GTA4App::OnShutdown() {
